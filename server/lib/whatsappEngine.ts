@@ -1,0 +1,615 @@
+import makeWASocket, {
+  AuthenticationCreds,
+  AuthenticationState,
+  Browsers,
+  BufferJSON,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  initAuthCreds,
+  makeCacheableSignalKeyStore,
+  proto,
+  SignalDataTypeMap,
+  WASocket,
+} from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import pino from 'pino';
+import { store } from '../db/store.js';
+import { decryptSecret, encryptSecret } from './crypto.js';
+import { executeBotPipeline } from './botTools.js';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+function encryptBaileysJson(val: unknown): string {
+  return encryptSecret(JSON.stringify(val, BufferJSON.replacer));
+}
+
+function decryptBaileysJson<T>(payload: string): T {
+  return JSON.parse(decryptSecret(payload), BufferJSON.reviver) as T;
+}
+
+function normalizeBareJid(jid: string | undefined | null): string {
+  if (!jid) return '';
+  return jid.split(':')[0].split('@')[0];
+}
+
+export type ExtractedMessage =
+  | { kind: 'text'; text: string }
+  | { kind: 'unsupported_media'; mediaLabel: string }
+  | { kind: 'ignore' };
+
+export function extractIncomingMessage(rawMessage: proto.IMessage | null | undefined): ExtractedMessage {
+  if (!rawMessage) return { kind: 'ignore' };
+
+  let msg: proto.IMessage | null | undefined = rawMessage;
+  for (let i = 0; i < 4 && msg; i++) {
+    if (msg.ephemeralMessage?.message) msg = msg.ephemeralMessage.message;
+    else if (msg.viewOnceMessage?.message) msg = msg.viewOnceMessage.message;
+    else if (msg.viewOnceMessageV2?.message) msg = msg.viewOnceMessageV2.message;
+    else if (msg.documentWithCaptionMessage?.message) msg = msg.documentWithCaptionMessage.message;
+    else if (msg.editedMessage?.message) msg = msg.editedMessage.message;
+    else break;
+  }
+  if (!msg) return { kind: 'ignore' };
+
+  if (msg.protocolMessage || msg.reactionMessage || msg.senderKeyDistributionMessage) {
+    return { kind: 'ignore' };
+  }
+
+  const text =
+    msg.conversation ||
+    msg.extendedTextMessage?.text ||
+    msg.imageMessage?.caption ||
+    msg.videoMessage?.caption ||
+    msg.documentMessage?.caption ||
+    msg.buttonsResponseMessage?.selectedDisplayText ||
+    msg.listResponseMessage?.title ||
+    '';
+
+  if (text.trim()) {
+    return { kind: 'text', text: text.trim() };
+  }
+
+  if (msg.audioMessage) return { kind: 'unsupported_media', mediaLabel: 'voice note or audio' };
+  if (msg.stickerMessage) return { kind: 'unsupported_media', mediaLabel: 'sticker' };
+  if (msg.imageMessage) return { kind: 'unsupported_media', mediaLabel: 'image without text' };
+  if (msg.videoMessage) return { kind: 'unsupported_media', mediaLabel: 'video without text' };
+  if (msg.documentMessage) return { kind: 'unsupported_media', mediaLabel: 'document without text' };
+  if (msg.locationMessage || msg.liveLocationMessage) return { kind: 'unsupported_media', mediaLabel: 'location pin' };
+  if (msg.contactMessage || msg.contactsArrayMessage) return { kind: 'unsupported_media', mediaLabel: 'contact card' };
+
+  return { kind: 'ignore' };
+}
+
+async function useStoreAuthState(sessionId: string): Promise<{
+  state: AuthenticationState;
+  saveCreds: () => Promise<void>;
+  clearAll: () => Promise<void>;
+}> {
+  const existing = await store.getWaCreds(sessionId);
+  let creds: AuthenticationCreds;
+  if (existing) {
+    try {
+      creds = decryptBaileysJson<AuthenticationCreds>(existing);
+    } catch {
+      await store.clearWaAuthState(sessionId);
+      creds = initAuthCreds();
+    }
+  } else {
+    creds = initAuthCreds();
+  }
+
+  const saveCreds = async () => {
+    await store.saveWaCreds(sessionId, encryptBaileysJson(creds));
+  };
+
+  const clearAll = async () => {
+    await store.clearWaAuthState(sessionId);
+  };
+
+  const state: AuthenticationState = {
+    creds,
+    keys: {
+      get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
+        const encryptedMap = await store.getWaAuthKeys(sessionId, type, ids);
+        const out: { [id: string]: SignalDataTypeMap[T] } = {};
+        for (const [id, encVal] of Object.entries(encryptedMap)) {
+          try {
+            let parsed = decryptBaileysJson<unknown>(encVal);
+            if (type === 'app-state-sync-key' && parsed) {
+              parsed = proto.Message.AppStateSyncKeyData.fromObject(parsed as Record<string, unknown>);
+            }
+            out[id] = parsed as SignalDataTypeMap[T];
+          } catch {
+            // skip unreadable key
+          }
+        }
+        return out;
+      },
+      set: async (data) => {
+        const entries: Array<{ keyType: string; keyId: string; encryptedValue: string | null }> = [];
+        for (const category of Object.keys(data) as (keyof SignalDataTypeMap)[]) {
+          const group = data[category];
+          if (!group) continue;
+          for (const [id, value] of Object.entries(group)) {
+            entries.push({
+              keyType: category,
+              keyId: id,
+              encryptedValue: value ? encryptBaileysJson(value) : null,
+            });
+          }
+        }
+        await store.setWaAuthKeys(sessionId, entries);
+      },
+    },
+  };
+
+  return { state, saveCreds, clearAll };
+}
+
+class EmbeddedWhatsAppEngine {
+  private sockets = new Map<string, WASocket>();
+  private timers = new Map<string, NodeJS.Timeout>();
+  private manualDisconnects = new Set<string>();
+  private reconnectAttempts = new Map<string, number>();
+  private chatQueues = new Map<string, Promise<void>>();
+  private booted = false;
+
+  async startSession(params: {
+    userId: string;
+    sessionId: string;
+    method: 'pairing_code' | 'qr';
+    phoneNumber?: string;
+    freshAuth?: boolean;
+    waitForCodeMs?: number;
+  }): Promise<{ pairingCode?: string; qr?: string }> {
+    const conn = await store.getOrCreateBotConnection(params.userId);
+    if (conn.sessionId !== params.sessionId) {
+      throw new Error('Session ownership verification failed');
+    }
+
+    this.manualDisconnects.delete(params.sessionId);
+    this.stopLocal(params.sessionId);
+
+    if (params.freshAuth) {
+      await store.clearWaAuthState(params.sessionId);
+      this.reconnectAttempts.delete(params.sessionId);
+    }
+
+    await store.updateBotConnection(params.userId, {
+      status: 'initializing',
+      connectionMethod: params.method,
+      phoneNumber: params.phoneNumber ? params.phoneNumber.replace(/\D/g, '') : undefined,
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      qrCode: null,
+      qrExpiresAt: null,
+      lastError: null,
+    });
+
+    const { state, saveCreds, clearAll } = await useStoreAuthState(params.sessionId);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      logger: logger.child({ sessionId: params.sessionId }),
+      browser: Browsers.ubuntu('Chrome'),
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, logger),
+      },
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    });
+
+    this.sockets.set(params.sessionId, sock);
+    let pairingRequested = false;
+    let resolveWait: ((result: { pairingCode?: string; qr?: string }) => void) | null = null;
+    let waitTimer: NodeJS.Timeout | null = null;
+
+    const finishWait = (result: { pairingCode?: string; qr?: string }) => {
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+      if (resolveWait) {
+        const fn = resolveWait;
+        resolveWait = null;
+        fn(result);
+      }
+    };
+
+    const codePromise = new Promise<{ pairingCode?: string; qr?: string }>((resolve) => {
+      resolveWait = resolve;
+      if (params.waitForCodeMs && params.waitForCodeMs > 0) {
+        waitTimer = setTimeout(() => {
+          waitTimer = null;
+          resolveWait = null;
+          resolve({});
+        }, params.waitForCodeMs);
+      } else {
+        resolveWait = null;
+        resolve({});
+      }
+    });
+
+    sock.ev.on('creds.update', () => {
+      if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) return;
+      void saveCreds();
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) {
+        return;
+      }
+
+      const { connection, lastDisconnect, qr } = update;
+
+      if (
+        params.method === 'pairing_code' &&
+        params.phoneNumber &&
+        !state.creds.registered &&
+        qr &&
+        !pairingRequested
+      ) {
+        pairingRequested = true;
+        try {
+          const digits = params.phoneNumber.replace(/\D/g, '');
+          const code = await sock.requestPairingCode(digits);
+          await store.updateBotConnection(params.userId, {
+            status: 'waiting_pairing_code',
+            connectionMethod: 'pairing_code',
+            phoneNumber: digits,
+            pairingCode: code,
+            pairingCodeExpiresAt: new Date(Date.now() + 180_000),
+            qrCode: null,
+            qrExpiresAt: null,
+            lastError: null,
+          });
+          finishWait({ pairingCode: code });
+        } catch (err) {
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            lastError: err instanceof Error ? err.message : 'Could not generate pairing code',
+          });
+          finishWait({});
+        }
+      } else if (params.method === 'qr' && qr) {
+        await store.updateBotConnection(params.userId, {
+          status: 'waiting_qr',
+          connectionMethod: 'qr',
+          qrCode: qr,
+          qrExpiresAt: new Date(Date.now() + 45_000),
+          pairingCode: null,
+          pairingCodeExpiresAt: null,
+          lastError: null,
+        });
+        finishWait({ qr });
+      }
+
+      if (connection === 'open') {
+        this.reconnectAttempts.delete(params.sessionId);
+        const linkedPhone = normalizeBareJid(sock.user?.id) || params.phoneNumber || null;
+        await store.markBotConnected(params.sessionId, linkedPhone, {
+          accountName: sock.user?.name || null,
+          accountJid: sock.user?.id || null,
+        });
+        await store.activateTrialIfPending(params.userId);
+        finishWait({});
+      }
+
+      if (connection === 'close') {
+        const boom = lastDisconnect?.error as Boom | undefined;
+        const statusCode = boom?.output?.statusCode;
+        const errMsg = boom?.message || '';
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          await clearAll();
+          await store.updateBotConnection(params.userId, {
+            status: 'disconnected',
+            lastError: 'WhatsApp device was logged out. Click Connect WhatsApp to link again.',
+          });
+          this.sockets.delete(params.sessionId);
+          finishWait({});
+          return;
+        }
+
+        if (statusCode === DisconnectReason.badSession || statusCode === DisconnectReason.multideviceMismatch) {
+          await clearAll();
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            lastError: 'WhatsApp session became invalid. Click Connect WhatsApp to pair a fresh device.',
+          });
+          this.sockets.delete(params.sessionId);
+          finishWait({});
+          return;
+        }
+
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          this.stopLocal(params.sessionId);
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            lastError: 'Session replaced by another WhatsApp connection. Click Reconnect or Refresh QR code.',
+          });
+          finishWait({});
+          return;
+        }
+
+        if (!state.creds.registered && (statusCode === DisconnectReason.timedOut || /qr refs/i.test(errMsg))) {
+          this.stopLocal(params.sessionId);
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            qrCode: null,
+            qrExpiresAt: null,
+            pairingCode: null,
+            pairingCodeExpiresAt: null,
+            lastError: 'QR code expired before scanning. Click Refresh QR code to generate a new one.',
+          });
+          finishWait({});
+          return;
+        }
+
+        const attempt = this.reconnectAttempts.get(params.sessionId) ?? 0;
+        if (statusCode !== DisconnectReason.restartRequired && attempt >= MAX_RECONNECT_ATTEMPTS) {
+          this.stopLocal(params.sessionId);
+          this.reconnectAttempts.delete(params.sessionId);
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            lastError: 'Connection failed after multiple retry attempts. Click Reconnect or Refresh QR code.',
+          });
+          finishWait({});
+          return;
+        }
+
+        if (statusCode !== DisconnectReason.restartRequired) {
+          this.reconnectAttempts.set(params.sessionId, attempt + 1);
+        }
+
+        await store.updateBotConnection(params.userId, { status: 'reconnecting' });
+        const delayMs =
+          statusCode === DisconnectReason.restartRequired ? 600 : Math.min(30_000, 3000 * 2 ** attempt);
+
+        const timer = setTimeout(() => {
+          if (this.manualDisconnects.has(params.sessionId)) return;
+          void this.startSession({
+            ...params,
+            freshAuth: false,
+            waitForCodeMs: 0,
+          }).catch(async (err) => {
+            await store.updateBotConnection(params.userId, {
+              status: 'error',
+              lastError: err instanceof Error ? err.message : 'Reconnection failed',
+            });
+          });
+        }, delayMs);
+        this.timers.set(params.sessionId, timer);
+      }
+    });
+
+    sock.ev.on('messages.upsert', (event) => {
+      if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) return;
+      if (event.type !== 'notify') return;
+
+      const ownBareJid = normalizeBareJid(sock.user?.id);
+      for (const m of event.messages) {
+        const messageId = m.key.id;
+        const remoteJid = m.key.remoteJid;
+        if (!messageId || m.key.fromMe || !remoteJid) continue;
+        if (
+          remoteJid === 'status@broadcast' ||
+          remoteJid.endsWith('@broadcast') ||
+          remoteJid.endsWith('@newsletter')
+        ) {
+          continue;
+        }
+        if (ownBareJid && normalizeBareJid(remoteJid) === ownBareJid) continue;
+
+        const extracted = extractIncomingMessage(m.message);
+        if (extracted.kind === 'ignore') continue;
+
+        this.enqueueChatWork(params.sessionId, remoteJid, async () => {
+          if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) return;
+          await this.handleIncomingMessage({
+            sock,
+            userId: params.userId,
+            sessionId: params.sessionId,
+            remoteJid,
+            messageId,
+            extracted,
+          });
+        });
+      }
+    });
+
+    return codePromise;
+  }
+
+  private enqueueChatWork(sessionId: string, remoteJid: string, fn: () => Promise<void>) {
+    const queueKey = `${sessionId}::${remoteJid}`;
+    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
+    const next = prev
+      .then(fn)
+      .catch((err) => console.error('[Ultimate Bot WhatsApp] Async chat error:', err))
+      .finally(() => {
+        if (this.chatQueues.get(queueKey) === next) {
+          this.chatQueues.delete(queueKey);
+        }
+      });
+    this.chatQueues.set(queueKey, next);
+  }
+
+  private async handleIncomingMessage(params: {
+    sock: WASocket;
+    userId: string;
+    sessionId: string;
+    remoteJid: string;
+    messageId: string;
+    extracted: Exclude<ExtractedMessage, { kind: 'ignore' }>;
+  }) {
+    const isGroup = params.remoteJid.endsWith('@g.us');
+    const [{ personality, subscription }, providers, knowledgeDocs, userMeta] = await Promise.all([
+      store.getBotDashboard(params.userId),
+      store.listAiProviders(),
+      store.listKnowledgeDocs(params.userId),
+      store.getBotUserStatus(params.userId),
+    ]);
+
+    if (!userMeta || userMeta.status !== 'active') return;
+    if (!personality.autoReplyEnabled || personality.emergencyStop) return;
+    if (isGroup && !personality.enableGroupReplies) return;
+
+    const now = Date.now();
+    const isAdmin = userMeta.role === 'admin';
+    const trialOk =
+      subscription.status === 'trialing' &&
+      subscription.trialEndsAt &&
+      new Date(subscription.trialEndsAt).getTime() > now;
+    const activeOk =
+      subscription.status === 'active' &&
+      subscription.currentPeriodEnd &&
+      new Date(subscription.currentPeriodEnd).getTime() > now;
+    if (!isAdmin && !trialOk && !activeOk) return;
+
+    if (params.extracted.kind === 'unsupported_media') {
+      if (isGroup) return;
+      const isNew = await store.saveBotMessageIfNew({
+        userId: params.userId,
+        sessionId: params.sessionId,
+        remoteJid: params.remoteJid,
+        waMessageId: params.messageId,
+        direction: 'inbound',
+        content: `[Unsupported ${params.extracted.mediaLabel}]`,
+      });
+      if (!isNew) return;
+      await store.touchBotActivity(params.sessionId);
+
+      const note = `Thanks for sending that ${params.extracted.mediaLabel}. I currently understand text messages best—please type what you need and I will assist right away.`;
+      const sent = await params.sock.sendMessage(params.remoteJid, { text: note });
+      const outId = sent?.key?.id || `out_${Date.now()}`;
+      await store.saveBotMessageIfNew({
+        userId: params.userId,
+        sessionId: params.sessionId,
+        remoteJid: params.remoteJid,
+        waMessageId: outId,
+        direction: 'outbound',
+        content: note,
+      });
+      return;
+    }
+
+    const inboundText = params.extracted.text;
+    const isNew = await store.saveBotMessageIfNew({
+      userId: params.userId,
+      sessionId: params.sessionId,
+      remoteJid: params.remoteJid,
+      waMessageId: params.messageId,
+      direction: 'inbound',
+      content: inboundText,
+    });
+    if (!isNew) return;
+
+    await store.touchBotActivity(params.sessionId);
+
+    const history = await store.getBotConversationHistory(
+      params.userId,
+      params.remoteJid,
+      personality.maxHistoryMessages || 12,
+      params.messageId
+    );
+
+    const preferredProviderId = await store.getModelProviderId(personality.modelId);
+    const result = await executeBotPipeline({
+      message: inboundText,
+      history,
+      personality,
+      knowledgeDocs,
+      providers,
+      preferredProviderId,
+    });
+
+    const finalReply = result.reply?.trim();
+    if (!finalReply) return;
+
+    const sent = await params.sock.sendMessage(params.remoteJid, { text: finalReply });
+    const outId = sent?.key?.id || `out_${Date.now()}`;
+    await store.saveBotMessageIfNew({
+      userId: params.userId,
+      sessionId: params.sessionId,
+      remoteJid: params.remoteJid,
+      waMessageId: outId,
+      direction: 'outbound',
+      content: finalReply,
+    });
+
+    if (result.totalTokens > 0) {
+      await store.recordAiUsage({
+        userId: params.userId,
+        providerId: result.providerId,
+        modelId: result.model,
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens,
+        totalTokens: result.totalTokens,
+      });
+    }
+  }
+
+  async disconnectSession(sessionId: string, opts?: { userId?: string }) {
+    if (opts?.userId) {
+      const conn = await store.getOrCreateBotConnection(opts.userId);
+      if (conn.sessionId !== sessionId) {
+        throw new Error('Session ownership verification failed');
+      }
+    }
+
+    this.manualDisconnects.add(sessionId);
+    this.reconnectAttempts.delete(sessionId);
+    const sock = this.sockets.get(sessionId);
+    this.stopLocal(sessionId);
+
+    if (sock) {
+      try {
+        await Promise.race([sock.logout(), new Promise((resolve) => setTimeout(resolve, 4000))]);
+      } catch {
+        // ignore logout failure on stale/closed socket
+      }
+    }
+    await store.clearWaAuthState(sessionId);
+  }
+
+  async restoreOnBoot() {
+    if (this.booted) return;
+    this.booted = true;
+    const sessions = await store.listActiveBotSessions();
+    for (const s of sessions) {
+      void this.startSession({
+        userId: s.userId,
+        sessionId: s.sessionId,
+        method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+        phoneNumber: s.phoneNumber ?? undefined,
+      }).catch((err) => console.error('Failed to restore WhatsApp session:', err));
+    }
+  }
+
+  activeSocketCount(): number {
+    return this.sockets.size;
+  }
+
+  private stopLocal(sessionId: string) {
+    const timer = this.timers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(sessionId);
+    }
+    const existing = this.sockets.get(sessionId);
+    if (existing) {
+      this.sockets.delete(sessionId);
+      try {
+        existing.end(undefined);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export const embeddedWhatsAppEngine = new EmbeddedWhatsAppEngine();

@@ -1,0 +1,1442 @@
+import express, { Request, Response, NextFunction } from 'express';
+import QRCode from 'qrcode';
+import { z } from 'zod';
+import { normalizeLoginPhone, store } from './db/store.js';
+import {
+  cleanEnv,
+  hashPassword,
+  safeDecryptSecret,
+  verifyPassword,
+} from './lib/crypto.js';
+import {
+  getSessionUser,
+  issueSession,
+  requireAdminUser,
+  requireAuthUser,
+  revokeSession,
+  sanitizeUser,
+} from './lib/auth.js';
+import {
+  authenticateLipwa,
+  fetchLipwaTransactions,
+  matchLipwaTransaction,
+  normalizeKenyanPhone,
+  sendLipwaStkPush,
+} from './lib/lipwa.js';
+import {
+  fetchProviderModels,
+  OPENROUTER_RECOMMENDED_MODELS,
+  PROVIDER_PRESETS,
+  runSimultaneousAiCompletion,
+} from './lib/aiRouter.js';
+import {
+  ADMIN_SIGNATURE_PRESETS,
+  executeBotPipeline,
+  getPersonaPresetsForRole,
+  runSurveyResearchAndCalibration,
+} from './lib/botTools.js';
+import { extractKnowledgeText } from './lib/knowledge.js';
+import { isGeminiConfigured, runHelperAiChat } from './lib/geminiHelper.js';
+import { callWorker, getWhatsAppEngineMode, isWorkerConfigured } from './lib/workerClient.js';
+
+const ADMIN_PHONE = normalizeLoginPhone(cleanEnv('ADMIN_PHONE') || '0746100508');
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimit(keyPrefix: string, maxRequests: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (bucket.count >= maxRequests) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+
+function verifyMutationHeader(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+  const hasCustomHeader = req.headers['x-requested-with'] === 'UltimateBot';
+  const origin = req.headers.origin;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+
+  if (hasBearer || hasCustomHeader) {
+    next();
+    return;
+  }
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === String(host).split(',')[0].trim()) {
+        next();
+        return;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  res.status(403).json({ error: 'Invalid request origin' });
+}
+
+export async function createApp() {
+  await store.init();
+
+  // Automatically restore connected WhatsApp bots when running on a persistent Node server
+  if (!process.env.VERCEL && !(await store.getWorkerUrl())) {
+    import('./lib/whatsappEngine.js')
+      .then(({ embeddedWhatsAppEngine }) => embeddedWhatsAppEngine.restoreOnBoot())
+      .catch((err) => console.error('[Ultimate Bot] Engine boot warning:', err));
+  }
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '8mb' }));
+  app.use('/api', verifyMutationHeader);
+
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await store.healthPing();
+      const [providers, lipwa, engine] = await Promise.all([
+        store.listAiProviders(),
+        store.getLipwaCredentials(),
+        getWhatsAppEngineMode(),
+      ]);
+      res.json({
+        ok: true,
+        dbMode: store.mode(),
+        activeAiProviders: providers.filter((p) => p.enabled).length,
+        lipwaConfigured: Boolean(lipwa),
+        workerConfigured: engine.ready,
+        whatsappEngineMode: engine.mode,
+        geminiConfigured: isGeminiConfigured(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Health error' });
+    }
+  });
+
+  // Public subscription plans for landing pricing cards
+  app.get('/api/plans', async (_req, res) => {
+    try {
+      const plans = await store.listPublicPlans();
+      res.json({ plans });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load plans' });
+    }
+  });
+
+  // In-App Helper AI endpoint
+  const helperAiSchema = z.object({
+    question: z.string().trim().min(1).max(1200),
+    contextHint: z.string().trim().max(120).optional(),
+    history: z
+      .array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(1500) }))
+      .max(10)
+      .optional(),
+  });
+
+  app.post('/api/helper-ai', rateLimit('helper-ai', 30, 60_000), async (req, res) => {
+    try {
+      const parsed = helperAiSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Please enter a question for Helper AI.' });
+        return;
+      }
+      const [providers, sessionUser] = await Promise.all([
+        store.listAiProviders(),
+        getSessionUser(req),
+      ]);
+      const result = await runHelperAiChat({
+        question: parsed.data.question,
+        history: parsed.data.history,
+        providers,
+        contextHint: parsed.data.contextHint,
+        isAdmin: sessionUser?.role === 'admin',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Helper AI unavailable' });
+    }
+  });
+
+  // === Phone + Password Auth (Admin 0746100508 routed silently) ===
+  const registerSchema = z.object({
+    phone: z.string().trim().min(9).max(20),
+    password: z.string().min(6).max(128),
+  });
+
+  app.post('/api/auth/register', rateLimit('register', 25, 60_000), async (req, res) => {
+    try {
+      const parsed = registerSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid phone number and a password (6+ characters)' });
+        return;
+      }
+      const phone = normalizeLoginPhone(parsed.data.phone);
+      if (phone.length < 9 || phone.length > 15) {
+        res.status(400).json({ error: 'Enter a valid phone number with country code (e.g. 254712345678)' });
+        return;
+      }
+
+      if (await store.findUserByIdentifier(phone)) {
+        res.status(409).json({ error: 'An account with this phone number already exists. Please sign in.' });
+        return;
+      }
+
+      const role: 'admin' | 'customer' = phone === ADMIN_PHONE ? 'admin' : 'customer';
+      const user = await store.createUserWorkspace({
+        phone,
+        fullName: role === 'admin' ? 'Platform Admin' : `+${phone}`,
+        passwordHash: hashPassword(parsed.data.password),
+        role,
+      });
+
+      const token = await issueSession(res, user.id);
+      await store.logAudit({
+        actorUserId: user.id,
+        action: role === 'admin' ? 'auth.admin_initialized' : 'auth.register',
+        targetType: 'user',
+        targetId: user.id,
+      });
+
+      res.status(201).json({ ok: true, token, user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed' });
+    }
+  });
+
+  const loginSchema = z.object({
+    phone: z.string().trim().min(4).max(100),
+    password: z.string().min(1),
+  });
+
+  app.post('/api/auth/login', rateLimit('login', 30, 60_000), async (req, res) => {
+    try {
+      const parsed = loginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter your phone number and password' });
+        return;
+      }
+
+      const normPhone = normalizeLoginPhone(parsed.data.phone);
+      let user = await store.findUserByIdentifier(parsed.data.phone);
+
+      // Seamless first-run setup when the designated admin phone (0746100508) signs in for the first time
+      if (!user && normPhone === ADMIN_PHONE) {
+        if (parsed.data.password.length < 6) {
+          res.status(400).json({ error: 'Choose a password with at least 6 characters' });
+          return;
+        }
+        user = await store.createUserWorkspace({
+          phone: ADMIN_PHONE,
+          fullName: 'Platform Admin',
+          passwordHash: hashPassword(parsed.data.password),
+          role: 'admin',
+        });
+        const token = await issueSession(res, user.id);
+        await store.logAudit({
+          actorUserId: user.id,
+          action: 'auth.admin_initialized',
+          targetType: 'user',
+          targetId: user.id,
+        });
+        res.json({ ok: true, token, user: sanitizeUser(user) });
+        return;
+      }
+
+      if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
+        res.status(401).json({ error: 'Invalid phone number or password' });
+        return;
+      }
+      if (user.status !== 'active') {
+        res.status(403).json({ error: 'This account is suspended. Contact WhatsApp help at +254 746 100 508.' });
+        return;
+      }
+
+      // Ensure designated admin phone always retains admin privileges upon valid password login
+      if (user.phone === ADMIN_PHONE && user.role !== 'admin') {
+        user = (await store.promoteUserToAdmin(user.id)) ?? user;
+      }
+
+      const token = await issueSession(res, user.id);
+      res.json({ ok: true, token, user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Login failed' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    await revokeSession(req, res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', async (req, res) => {
+    const user = await getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ user: null });
+      return;
+    }
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  // === WhatsApp Device Linking ===
+  app.get('/api/whatsapp', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const [conn, engine] = await Promise.all([
+        store.getOrCreateBotConnection(user.id),
+        getWhatsAppEngineMode(),
+      ]);
+      const qrExpired = Boolean(conn.qrExpiresAt && new Date(conn.qrExpiresAt).getTime() <= Date.now());
+      const qrDataUrl =
+        conn.qrCode && !qrExpired ? await QRCode.toDataURL(conn.qrCode, { width: 280, margin: 2 }) : null;
+
+      res.json({
+        sessionId: conn.sessionId,
+        status: conn.status,
+        connectionMethod: conn.connectionMethod,
+        phoneNumber: conn.phoneNumber,
+        accountName: typeof conn.metadata?.accountName === 'string' ? conn.metadata.accountName : null,
+        accountJid: typeof conn.metadata?.accountJid === 'string' ? conn.metadata.accountJid : null,
+        pairingCode: conn.pairingCode,
+        pairingCodeExpiresAt: conn.pairingCodeExpiresAt,
+        qrDataUrl,
+        qrExpiresAt: conn.qrExpiresAt,
+        qrExpired,
+        lastError: conn.lastError,
+        lastConnectedAt: conn.lastConnectedAt,
+        lastActivityAt: conn.lastActivityAt,
+        workerConfigured: engine.ready,
+        engineMode: engine.mode,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load WhatsApp status' });
+    }
+  });
+
+  const connectSchema = z.object({
+    method: z.enum(['pairing_code', 'qr']),
+    phoneNumber: z.string().trim().optional(),
+  });
+
+  app.post('/api/whatsapp/connect', rateLimit('wa-connect', 20, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = connectSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid connection request' });
+        return;
+      }
+
+      const digits = parsed.data.phoneNumber ? normalizeLoginPhone(parsed.data.phoneNumber) : '';
+      if (parsed.data.method === 'pairing_code' && (digits.length < 10 || digits.length > 15)) {
+        res.status(400).json({
+          error: 'Enter your WhatsApp number with country code (e.g. 254712345678)',
+        });
+        return;
+      }
+
+      if (!(await isWorkerConfigured())) {
+        res.status(503).json({
+          error:
+            'Persistent WhatsApp worker is not configured yet. Set WHATSAPP_WORKER_URL in Vercel or Admin Dashboard → Engine Settings.',
+        });
+        return;
+      }
+
+      const conn = await store.getOrCreateBotConnection(user.id);
+      await store.updateBotConnection(user.id, {
+        status: 'initializing',
+        connectionMethod: parsed.data.method,
+        phoneNumber: digits || conn.phoneNumber,
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        qrCode: null,
+        qrExpiresAt: null,
+        lastError: null,
+      });
+
+      try {
+        const workerRes = await callWorker<{ pairingCode?: string; qr?: string }>('/internal/whatsapp/connect', {
+          userId: user.id,
+          sessionId: conn.sessionId,
+          method: parsed.data.method,
+          phoneNumber: digits || undefined,
+          freshAuth: true,
+        });
+
+        await store.logAudit({
+          actorUserId: user.id,
+          action: `whatsapp.connect.${parsed.data.method}`,
+          targetType: 'bot_connection',
+          targetId: conn.sessionId,
+        });
+
+        const latest = await store.getOrCreateBotConnection(user.id);
+        const qrRaw = workerRes.qr || latest.qrCode;
+        const qrDataUrl = qrRaw ? await QRCode.toDataURL(qrRaw, { width: 280, margin: 2 }) : null;
+
+        res.json({
+          ok: true,
+          status: latest.status,
+          pairingCode: workerRes.pairingCode ?? latest.pairingCode ?? null,
+          qr: qrRaw ?? null,
+          qrDataUrl,
+        });
+      } catch (workerErr) {
+        const errMsg = workerErr instanceof Error ? workerErr.message : 'Unable to start WhatsApp link';
+        await store.updateBotConnection(user.id, {
+          status: 'error',
+          lastError: errMsg,
+        });
+        res.status(502).json({ error: errMsg });
+      }
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to start WhatsApp link' });
+    }
+  });
+
+  app.post('/api/whatsapp/disconnect', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const conn = await store.getOrCreateBotConnection(user.id);
+      if (await isWorkerConfigured()) {
+        await callWorker('/internal/whatsapp/disconnect', {
+          userId: user.id,
+          sessionId: conn.sessionId,
+        });
+      }
+      await store.clearWaAuthState(conn.sessionId);
+      await store.updateBotConnection(user.id, {
+        status: 'disconnected',
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        qrCode: null,
+        qrExpiresAt: null,
+        lastError: null,
+      });
+      res.json({ ok: true, status: 'disconnected' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Disconnect failed' });
+    }
+  });
+
+  app.post('/api/whatsapp/reconnect', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      if (!(await isWorkerConfigured())) {
+        res.status(503).json({ error: 'Persistent WhatsApp worker is unavailable right now.' });
+        return;
+      }
+      const conn = await store.getOrCreateBotConnection(user.id);
+      await store.updateBotConnection(user.id, { status: 'reconnecting', lastError: null });
+      await callWorker('/internal/whatsapp/reconnect', {
+        userId: user.id,
+        sessionId: conn.sessionId,
+        method: conn.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+        phoneNumber: conn.phoneNumber || undefined,
+        freshAuth: false,
+      });
+      res.json({ ok: true, status: 'reconnecting' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Reconnect failed' });
+    }
+  });
+
+  // === Bot Personality Studio, Knowledge Training & Multi-AI Sandbox ===
+  app.get('/api/bot/config', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const [data, docs] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listKnowledgeDocs(user.id),
+      ]);
+      res.json({
+        ...data,
+        knowledgeDocs: docs.map((d) => ({
+          id: d.id,
+          title: d.title,
+          fileName: d.fileName,
+          docType: d.docType,
+          charCount: d.charCount,
+          preview: d.contentText.slice(0, 220),
+          createdAt: d.createdAt,
+        })),
+        personaPresets: getPersonaPresetsForRole(user.role),
+        builtInAiReady: isGeminiConfigured(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load bot config' });
+    }
+  });
+
+  app.get('/api/bot/knowledge', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const docs = await store.listKnowledgeDocs(user.id);
+      res.json({
+        docs: docs.map((d) => ({
+          id: d.id,
+          title: d.title,
+          fileName: d.fileName,
+          docType: d.docType,
+          charCount: d.charCount,
+          preview: d.contentText.slice(0, 220),
+          createdAt: d.createdAt,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load training files' });
+    }
+  });
+
+  const knowledgeUploadSchema = z.object({
+    title: z.string().trim().min(1).max(100).optional(),
+    fileName: z.string().trim().min(1).max(160),
+    mimeType: z.string().trim().max(120).optional(),
+    base64Data: z.string().max(7_000_000).optional(),
+    rawText: z.string().max(60_000).optional(),
+  });
+
+  app.post('/api/bot/knowledge', rateLimit('bot-knowledge', 20, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = knowledgeUploadSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid training document payload' });
+        return;
+      }
+      const existing = await store.listKnowledgeDocs(user.id);
+      if (existing.length >= 15) {
+        res.status(400).json({ error: 'Maximum of 15 training documents reached. Delete an older item first.' });
+        return;
+      }
+
+      const extracted = await extractKnowledgeText({
+        fileName: parsed.data.fileName,
+        mimeType: parsed.data.mimeType,
+        base64Data: parsed.data.base64Data,
+        rawText: parsed.data.rawText,
+      });
+
+      const doc = await store.addKnowledgeDoc({
+        userId: user.id,
+        title: parsed.data.title || parsed.data.fileName,
+        fileName: parsed.data.fileName,
+        docType: extracted.docType,
+        charCount: extracted.charCount,
+        contentText: extracted.contentText,
+      });
+
+      await store.logAudit({
+        actorUserId: user.id,
+        action: 'bot.knowledge.added',
+        targetType: 'bot_knowledge_doc',
+        targetId: doc.id,
+        metadata: { docType: doc.docType, charCount: doc.charCount },
+      });
+
+      res.status(201).json({
+        ok: true,
+        doc: {
+          id: doc.id,
+          title: doc.title,
+          fileName: doc.fileName,
+          docType: doc.docType,
+          charCount: doc.charCount,
+          preview: doc.contentText.slice(0, 220),
+          createdAt: doc.createdAt,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process training document' });
+    }
+  });
+
+  app.delete('/api/bot/knowledge/:id', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const deleted = await store.deleteKnowledgeDoc(req.params.id, user.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Training document not found' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete training document' });
+    }
+  });
+
+  const surveyTrainSchema = z.object({
+    interests: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
+    goals: z.array(z.string().trim().min(1).max(60)).max(8).default([]),
+    musicPreferences: z.array(z.string().trim().min(1).max(60)).max(8).default([]),
+    favoriteArtists: z.string().trim().max(200).optional(),
+    preferredVibe: z.string().trim().min(2).max(40).default('auto'),
+    slangLevel: z.number().min(0).max(100).default(70),
+    humorLevel: z.number().min(0).max(100).default(65),
+    depthLevel: z.number().min(0).max(100).default(60),
+    customFocus: z.string().trim().max(300).optional(),
+    applyToPersonality: z.boolean().default(true),
+  });
+
+  app.post('/api/bot/survey-train', rateLimit('bot-survey-train', 12, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = surveyTrainSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Select at least one topic to research' });
+        return;
+      }
+
+      const [{ personality }, providers, existingDocs] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+        store.listKnowledgeDocs(user.id),
+      ]);
+
+      const calibration = await runSurveyResearchAndCalibration({
+        input: {
+          botName: personality.botName,
+          interests: parsed.data.interests,
+          goals: parsed.data.goals,
+          musicPreferences: parsed.data.musicPreferences,
+          favoriteArtists: parsed.data.favoriteArtists,
+          preferredVibe: parsed.data.preferredVibe,
+          slangLevel: parsed.data.slangLevel,
+          humorLevel: parsed.data.humorLevel,
+          depthLevel: parsed.data.depthLevel,
+          customFocus: parsed.data.customFocus,
+          isAdmin: user.role === 'admin',
+        },
+        providers,
+        preferredModel: personality.modelId,
+      });
+
+      // Keep within 15 docs by replacing oldest survey dossier if full
+      if (existingDocs.length >= 15) {
+        const oldSurvey = existingDocs.find((d) => d.fileName === 'survey-research.md');
+        if (oldSurvey) {
+          await store.deleteKnowledgeDoc(oldSurvey.id, user.id);
+        } else {
+          res.status(400).json({ error: 'Maximum of 15 training docs reached. Delete an older item first.' });
+          return;
+        }
+      }
+
+      const doc = await store.addKnowledgeDoc({
+        userId: user.id,
+        title: calibration.dossierTitle,
+        fileName: 'survey-research.md',
+        docType: 'markdown',
+        charCount: calibration.dossierMarkdown.length,
+        contentText: calibration.dossierMarkdown,
+      });
+
+      let updatedPersonality = personality;
+      if (parsed.data.applyToPersonality) {
+        updatedPersonality = await store.updateBotPersonality(user.id, {
+          personaPreset: calibration.recommendedPreset,
+          tone: calibration.recommendedTone,
+          responseLength: calibration.recommendedResponseLength,
+          language: calibration.recommendedLanguage,
+          maxHistoryMessages: calibration.recommendedHistoryMessages,
+          systemPrompt: calibration.calculatedPrompt,
+          enableWebSearch: true,
+        });
+      }
+
+      if (calibration.totalTokens > 0) {
+        await store.recordAiUsage({
+          userId: user.id,
+          providerId: calibration.providerId,
+          modelId: calibration.modelUsed,
+          promptTokens: calibration.promptTokens,
+          completionTokens: calibration.completionTokens,
+          totalTokens: calibration.totalTokens,
+        });
+      }
+
+      await store.logAudit({
+        actorUserId: user.id,
+        action: 'bot.survey_trained',
+        targetType: 'bot_knowledge_doc',
+        targetId: doc.id,
+        metadata: {
+          interests: parsed.data.interests,
+          musicPreferences: parsed.data.musicPreferences,
+          engine: calibration.engineUsed,
+          metrics: calibration.metrics,
+        },
+      });
+
+      res.status(201).json({
+        ok: true,
+        calibration,
+        updatedPersonality,
+        doc: {
+          id: doc.id,
+          title: doc.title,
+          fileName: doc.fileName,
+          docType: doc.docType,
+          charCount: doc.charCount,
+          preview: doc.contentText.slice(0, 220),
+          createdAt: doc.createdAt,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Survey research & training failed' });
+    }
+  });
+
+  const patchBotSchema = z.object({
+    botName: z.string().trim().min(2).max(60).optional(),
+    personaPreset: z.string().trim().min(2).max(40).optional(),
+    systemPrompt: z.string().trim().min(5).max(4000).optional(),
+    tone: z.string().trim().min(2).max(40).optional(),
+    language: z.string().trim().min(2).max(40).optional(),
+    responseLength: z.enum(['concise', 'balanced', 'detailed']).optional(),
+    welcomeMessage: z.string().trim().max(600).optional(),
+    signature: z.string().trim().max(200).optional(),
+    commandPrefix: z.string().trim().min(1).max(3).optional(),
+    enableWebSearch: z.boolean().optional(),
+    enableUrlDownload: z.boolean().optional(),
+    enableGroupReplies: z.boolean().optional(),
+    autoReplyEnabled: z.boolean().optional(),
+    emergencyStop: z.boolean().optional(),
+    maxHistoryMessages: z.number().int().min(2).max(30).optional(),
+    modelId: z.string().trim().min(2).max(120).optional(),
+  });
+
+  app.patch('/api/bot/config', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = patchBotSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI configuration' });
+        return;
+      }
+      const updated = await store.updateBotPersonality(user.id, parsed.data);
+      res.json({ ok: true, personality: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save configuration' });
+    }
+  });
+
+  app.post('/api/bot/test', rateLimit('bot-test', 30, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z.object({ message: z.string().trim().min(1).max(1200) }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a test message' });
+        return;
+      }
+      const [{ personality }, providers, knowledgeDocs] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+        store.listKnowledgeDocs(user.id),
+      ]);
+      const preferredProviderId = await store.getModelProviderId(personality.modelId);
+
+      const result = await executeBotPipeline({
+        message: parsed.data.message,
+        personality,
+        knowledgeDocs,
+        providers,
+        preferredProviderId,
+      });
+
+      if (result.totalTokens > 0) {
+        await store.recordAiUsage({
+          userId: user.id,
+          providerId: result.providerId,
+          modelId: result.model,
+          promptTokens: result.promptTokens,
+          completionTokens: result.completionTokens,
+          totalTokens: result.totalTokens,
+        });
+      }
+
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'AI test failed' });
+    }
+  });
+
+  // === Lipwa M-Pesa Payments ===
+  app.get('/api/payments', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const [billing, lipwa] = await Promise.all([store.getBillingData(user.id), store.getLipwaCredentials()]);
+      res.json({ ...billing, lipwaConfigured: Boolean(lipwa) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load billing' });
+    }
+  });
+
+  const initiatePaySchema = z.object({
+    planId: z.string().min(1),
+    phone: z.string().trim().min(9).max(15),
+  });
+
+  app.post('/api/payments/initiate', rateLimit('pay-init', 12, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = initiatePaySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid M-Pesa phone number and select a plan' });
+        return;
+      }
+
+      const lipwaCreds = await store.getLipwaCredentials();
+      if (!lipwaCreds) {
+        res.status(503).json({
+          error: 'M-Pesa checkout is currently being configured. Need help? Message +254 746 100 508 on WhatsApp.',
+        });
+        return;
+      }
+
+      const plan = await store.getPlanById(parsed.data.planId);
+      if (!plan || !plan.active) {
+        res.status(404).json({ error: 'Subscription plan not found' });
+        return;
+      }
+
+      const normalizedPhone = normalizeKenyanPhone(parsed.data.phone);
+      const startedAtMs = String(Date.now());
+      const pushId = await sendLipwaStkPush(lipwaCreds, normalizedPhone, plan.priceKes);
+
+      const payment = await store.createPendingPaymentAndJob({
+        userId: user.id,
+        planId: plan.id,
+        durationDays: plan.durationDays,
+        phone: normalizedPhone,
+        amountKes: plan.priceKes,
+        pushId,
+        startedAtMs,
+      });
+
+      await store.logAudit({
+        actorUserId: user.id,
+        action: 'payment.initiated',
+        targetType: 'payment',
+        targetId: payment.id,
+        metadata: { amountKes: plan.priceKes, pushId },
+      });
+
+      res.json({ ok: true, paymentId: payment.id, pushId, status: payment.status });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Payment initiation failed' });
+    }
+  });
+
+  app.get('/api/payments/:id', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const payment = await store.findPaymentForUser(req.params.id, user.id);
+      if (!payment) {
+        res.status(404).json({ error: 'Payment not found' });
+        return;
+      }
+
+      const lipwaCreds = await store.getLipwaCredentials();
+      if (payment.status === 'PENDING' && payment.pushId && lipwaCreds) {
+        const startedMs = Number(payment.startedAtMs);
+        if (Date.now() - startedMs > 90_000) {
+          await store.markPaymentTimedOut(payment.id);
+          payment.status = 'TIMEOUT';
+        } else {
+          try {
+            const txs = await fetchLipwaTransactions(lipwaCreds);
+            const match = matchLipwaTransaction(txs, {
+              phone: payment.phone,
+              expectedAmount: payment.amountKes,
+              pushId: payment.pushId,
+              startedAtMs: startedMs,
+            });
+            if (match?.receipt_number) {
+              const plan = await store.getPlanById(payment.planId);
+              const confirmed = await store.confirmPaymentAndActivateSub({
+                paymentId: payment.id,
+                userId: user.id,
+                planId: payment.planId,
+                durationDays: plan?.durationDays ?? 30,
+                receiptNumber: match.receipt_number,
+                rawResponse: match as unknown as Record<string, unknown>,
+              });
+              if (confirmed) {
+                payment.status = 'CONFIRMED';
+                payment.receiptNumber = match.receipt_number;
+              }
+            }
+          } catch {
+            // Keep PENDING while Safaricom settles
+          }
+        }
+      }
+
+      res.json({ payment });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to check payment' });
+    }
+  });
+
+  // === Extensive Super Admin Console APIs ===
+  app.get('/api/admin/overview', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const [overview, engine, adminBot] = await Promise.all([
+        store.getAdminOverview(),
+        getWhatsAppEngineMode(),
+        store.getBotDashboard(admin.id),
+      ]);
+      res.json({
+        ...overview,
+        providerPresets: PROVIDER_PRESETS,
+        openRouterRecommendedModels: OPENROUTER_RECOMMENDED_MODELS,
+        engineStatus: engine,
+        geminiConfigured: isGeminiConfigured(),
+        adminBotPersonality: adminBot.personality,
+        adminSignaturePresets: ADMIN_SIGNATURE_PRESETS,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Admin overview failed' });
+    }
+  });
+
+  app.post('/api/admin/ai-providers/import-env', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const importedCount = await store.syncEnvAiProviders();
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_provider.import_env',
+        targetType: 'ai_provider',
+        metadata: { importedCount },
+      });
+      res.json({ ok: true, importedCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to import keys from .env' });
+    }
+  });
+
+  const addProviderSchema = z.object({
+    name: z.string().trim().min(2).max(60),
+    providerType: z.enum(['openrouter', 'openai', 'groq', 'deepseek', 'gemini', 'together', 'custom']),
+    baseUrl: z.string().trim().url(),
+    apiKey: z.string().trim().min(8).max(400),
+    defaultModel: z.string().trim().min(2).max(120),
+    priority: z.number().int().min(1).max(100).default(1),
+  });
+
+  app.post('/api/admin/ai-providers', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = addProviderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI provider config' });
+        return;
+      }
+      const parsedUrl = new URL(parsed.data.baseUrl);
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        res.status(400).json({ error: 'Base URL must use https:// or http://' });
+        return;
+      }
+
+      const cleanKey = parsed.data.apiKey.replace(/^Bearer\s+/i, '').trim();
+      if (cleanKey.length < 8) {
+        res.status(400).json({ error: 'Enter a valid provider API key' });
+        return;
+      }
+
+      const models = await fetchProviderModels({
+        baseUrl: parsed.data.baseUrl,
+        apiKey: cleanKey,
+        fallbackModel: parsed.data.defaultModel,
+      });
+
+      const provider = await store.addAiProvider({
+        ...parsed.data,
+        apiKey: cleanKey,
+        models,
+      });
+
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_provider.added',
+        targetType: 'ai_provider',
+        targetId: provider.id,
+        metadata: { name: provider.name, providerType: provider.providerType, modelsSynced: models.length },
+      });
+
+      res.status(201).json({ ok: true, providerId: provider.id, modelsSynced: models.length });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add AI provider' });
+    }
+  });
+
+  app.post('/api/admin/models', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = z
+        .object({
+          modelId: z.string().trim().min(2).max(140),
+          name: z.string().trim().max(140).optional(),
+          providerId: z.string().trim().optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid model slug (e.g. openai/gpt-4o-mini)' });
+        return;
+      }
+      const providers = await store.listAiProviders();
+      const targetProviderId =
+        parsed.data.providerId ||
+        providers.find((p) => p.enabled && p.providerType === 'openrouter')?.id ||
+        providers.find((p) => p.enabled)?.id ||
+        providers[0]?.id ||
+        null;
+
+      await store.addCustomAiModel({
+        id: parsed.data.modelId,
+        name: parsed.data.name || parsed.data.modelId,
+        providerId: targetProviderId,
+      });
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_model.added',
+        targetType: 'ai_model',
+        targetId: parsed.data.modelId,
+      });
+      res.status(201).json({ ok: true, modelId: parsed.data.modelId });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to add model slug' });
+    }
+  });
+
+  app.post('/api/admin/ai-providers/:id/test', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const providers = await store.listAiProviders();
+      const target = providers.find((p) => p.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'Provider not found' });
+        return;
+      }
+
+      const t0 = Date.now();
+      const result = await runSimultaneousAiCompletion({
+        providers: [{ ...target, enabled: true }],
+        preferredProviderId: target.id,
+        preferredModel: target.defaultModel,
+        messages: [{ role: 'user', content: 'Reply with: Ultimate Bot AI verified.' }],
+      });
+      res.json({
+        ok: true,
+        latencyMs: Date.now() - t0,
+        model: result.model,
+        reply: result.reply,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Provider test failed' });
+    }
+  });
+
+  app.post('/api/admin/ai-providers/:id/sync', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const providers = await store.listAiProviders();
+      const target = providers.find((p) => p.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'Provider not found' });
+        return;
+      }
+      let apiKey = safeDecryptSecret(target.encryptedApiKey);
+      if (!apiKey) {
+        if (target.providerType === 'openrouter') apiKey = cleanEnv('OPENROUTER_API_KEY');
+        else if (target.providerType === 'openai') apiKey = cleanEnv('OPENAI_API_KEY');
+        else if (target.providerType === 'groq') apiKey = cleanEnv('GROQ_API_KEY');
+        else if (target.providerType === 'deepseek') apiKey = cleanEnv('DEEPSEEK_API_KEY');
+      }
+      if (!apiKey) {
+        res.status(400).json({ error: 'API key could not be decrypted. Re-add the key or set it in .env.' });
+        return;
+      }
+      const models = await fetchProviderModels({
+        baseUrl: target.baseUrl,
+        apiKey,
+        fallbackModel: target.defaultModel,
+      });
+      const syncedCount = await store.syncAiProviderModels(target.id, models);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_provider.synced',
+        targetType: 'ai_provider',
+        targetId: target.id,
+        metadata: { syncedCount },
+      });
+      res.json({ ok: true, discovered: syncedCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Model sync failed' });
+    }
+  });
+
+  app.patch('/api/admin/ai-providers/:id', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid toggle payload' });
+        return;
+      }
+      await store.toggleAiProvider(req.params.id, parsed.data.enabled);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_provider.toggled',
+        targetType: 'ai_provider',
+        targetId: req.params.id,
+        metadata: { enabled: parsed.data.enabled },
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update provider' });
+    }
+  });
+
+  app.delete('/api/admin/ai-providers/:id', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      await store.deleteAiProvider(req.params.id);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.ai_provider.deleted',
+        targetType: 'ai_provider',
+        targetId: req.params.id,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete provider' });
+    }
+  });
+
+  // === Admin Lipwa M-Pesa Config & Test STK ===
+  const lipwaCfgSchema = z.object({
+    email: z.string().trim().email(),
+    password: z.string().min(1),
+    channelId: z.string().trim().min(2),
+  });
+
+  app.post('/api/admin/lipwa', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = lipwaCfgSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter Lipwa email, password & channel ID' });
+        return;
+      }
+      await authenticateLipwa(parsed.data, true);
+      await store.saveLipwaCredentials(parsed.data);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.lipwa.configured',
+        targetType: 'system_settings',
+        metadata: { email: parsed.data.email, channelId: parsed.data.channelId },
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lipwa verification failed' });
+    }
+  });
+
+  app.post('/api/admin/lipwa/test-stk', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = z
+        .object({
+          phone: z.string().trim().min(9).max(15),
+          amountKes: z.number().int().min(1).max(150_000).default(1),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid Safaricom phone number and amount (KES)' });
+        return;
+      }
+      const creds = await store.getLipwaCredentials();
+      if (!creds) {
+        res.status(400).json({ error: 'Configure and save Lipwa credentials first.' });
+        return;
+      }
+      const pushId = await sendLipwaStkPush(creds, parsed.data.phone, parsed.data.amountKes);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.lipwa.test_stk',
+        targetType: 'payment',
+        metadata: { pushId, amountKes: parsed.data.amountKes },
+      });
+      res.json({ ok: true, pushId });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Test STK push failed' });
+    }
+  });
+
+  app.post('/api/admin/payments/:id/confirm', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = z.object({ receiptNumber: z.string().trim().min(4).max(40) }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid M-Pesa receipt code (e.g. SH92XYZ123)' });
+        return;
+      }
+      const ok = await store.confirmPaymentManually(req.params.id, parsed.data.receiptNumber.toUpperCase());
+      if (!ok) {
+        res.status(400).json({ error: 'Payment could not be confirmed (already confirmed or duplicate receipt).' });
+        return;
+      }
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.payment.manual_confirm',
+        targetType: 'payment',
+        targetId: req.params.id,
+        metadata: { receiptNumber: parsed.data.receiptNumber.toUpperCase() },
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Confirmation failed' });
+    }
+  });
+
+  // === Admin Subscription Plans Management ===
+  const createPlanSchema = z.object({
+    name: z.string().trim().min(2).max(60),
+    description: z.string().trim().min(4).max(200),
+    priceKes: z.number().int().min(1).max(1_000_000),
+    durationDays: z.number().int().min(1).max(365),
+    monthlyMessageLimit: z.number().int().min(10).max(10_000_000),
+  });
+
+  app.post('/api/admin/plans', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = createPlanSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid plan details' });
+        return;
+      }
+      const plan = await store.createPlan(parsed.data);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.plan.created',
+        targetType: 'subscription_plan',
+        targetId: plan.id,
+      });
+      res.status(201).json({ ok: true, plan });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create plan' });
+    }
+  });
+
+  app.patch('/api/admin/plans/:id', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = createPlanSchema.partial().extend({ active: z.boolean().optional() }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid plan update' });
+        return;
+      }
+      await store.updatePlan(req.params.id, parsed.data);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.plan.updated',
+        targetType: 'subscription_plan',
+        targetId: req.params.id,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update plan' });
+    }
+  });
+
+  app.delete('/api/admin/plans/:id', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      await store.deletePlan(req.params.id);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.plan.deleted',
+        targetType: 'subscription_plan',
+        targetId: req.params.id,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Cannot delete plan in use; toggle it inactive instead.' });
+    }
+  });
+
+  // === Admin Optional WhatsApp Engine URL & Health ===
+  app.post('/api/admin/worker', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = z.object({ url: z.string().trim().max(300) }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid URL' });
+        return;
+      }
+      if (parsed.data.url) {
+        const u = new URL(parsed.data.url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          res.status(400).json({ error: 'Worker URL must use http:// or https://' });
+          return;
+        }
+      }
+      await store.saveWorkerUrl(parsed.data.url);
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: 'admin.worker.updated',
+        targetType: 'system_settings',
+      });
+      const engineStatus = await getWhatsAppEngineMode();
+      res.json({ ok: true, engineStatus });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update engine URL' });
+    }
+  });
+
+  app.get('/api/admin/worker/status', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const engine = await getWhatsAppEngineMode();
+      let remoteHealthy = false;
+      if (engine.mode === 'external' && engine.remoteUrl) {
+        try {
+          const ping = await fetch(`${engine.remoteUrl}/health`, { signal: AbortSignal.timeout(4000) });
+          remoteHealthy = ping.ok;
+        } catch {
+          remoteHealthy = false;
+        }
+      }
+      res.json({ ok: true, engine, remoteHealthy });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to check engine' });
+    }
+  });
+
+  const adminActionSchema = z.discriminatedUnion('type', [
+    z.object({ type: z.literal('toggle_model'), modelId: z.string().min(1), enabled: z.boolean() }),
+    z.object({ type: z.literal('set_default_model'), modelId: z.string().min(1) }),
+    z.object({
+      type: z.literal('set_user_status'),
+      userId: z.string().min(1),
+      status: z.enum(['active', 'suspended']),
+    }),
+    z.object({ type: z.literal('disconnect_bot'), userId: z.string().min(1) }),
+    z.object({ type: z.literal('reconnect_bot'), userId: z.string().min(1) }),
+    z.object({ type: z.literal('delete_user'), userId: z.string().min(1) }),
+    z.object({
+      type: z.literal('extend_subscription'),
+      userId: z.string().min(1),
+      days: z.number().int().min(1).max(365),
+    }),
+    z.object({ type: z.literal('assign_plan'), userId: z.string().min(1), planId: z.string().min(1) }),
+    z.object({ type: z.literal('revoke_subscription'), userId: z.string().min(1) }),
+    z.object({ type: z.literal('toggle_plan'), planId: z.string().min(1), active: z.boolean() }),
+  ]);
+
+  app.post('/api/admin/actions', async (req, res) => {
+    try {
+      const admin = await requireAdminUser(req, res);
+      if (!admin) return;
+      const parsed = adminActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid admin action' });
+        return;
+      }
+      const act = parsed.data;
+      if (act.type === 'disconnect_bot') {
+        const conn = await store.getOrCreateBotConnection(act.userId);
+        if (await isWorkerConfigured()) {
+          await callWorker('/internal/whatsapp/disconnect', { userId: act.userId, sessionId: conn.sessionId });
+        }
+        await store.clearWaAuthState(conn.sessionId);
+        await store.updateBotConnection(act.userId, {
+          status: 'disconnected',
+          pairingCode: null,
+          qrCode: null,
+          lastError: null,
+        });
+      } else if (act.type === 'reconnect_bot') {
+        const conn = await store.getOrCreateBotConnection(act.userId);
+        if (await isWorkerConfigured()) {
+          await store.updateBotConnection(act.userId, { status: 'reconnecting', lastError: null });
+          await callWorker('/internal/whatsapp/reconnect', {
+            userId: act.userId,
+            sessionId: conn.sessionId,
+            method: conn.connectionMethod || 'qr',
+            phoneNumber: conn.phoneNumber || undefined,
+            freshAuth: false,
+          });
+        }
+      } else if (act.type === 'delete_user') {
+        if (act.userId === admin.id) {
+          res.status(400).json({ error: 'Cannot delete the currently active admin account.' });
+          return;
+        }
+        await store.deleteUser(act.userId);
+      } else {
+        await store.runAdminAction(act);
+      }
+      await store.logAudit({
+        actorUserId: admin.id,
+        action: `admin.${act.type}`,
+        targetType: 'platform',
+        metadata: act,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Admin action failed' });
+    }
+  });
+
+  return app;
+}

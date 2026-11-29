@@ -1,0 +1,33 @@
+{
+  "name": "ultimate-bot-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Desktop WebView application for Ultimate Bot (Windows, macOS, Linux)",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win",
+    "dist:mac": "electron-builder --mac",
+    "dist:linux": "electron-builder --linux"
+  },
+  "build": {
+    "appId": "com.ultimatebot.desktop",
+    "productName": "Ultimate Bot",
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": ["nsis"]
+    },
+    "mac": {
+      "target": ["dmg"]
+    },
+    "linux": {
+      "target": ["AppImage"]
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ultimate Bot — Reconnecting</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #000;
+        color: #f4f4f5;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        max-width: 400px;
+        padding: 28px;
+        border-radius: 18px;
+        border: 1px solid rgba(0, 255, 136, 0.3);
+        background: #0a0a0c;
+        text-align: center;
+      }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      p { font-size: 13px; color: #a1a1aa; line-height: 1.5; margin: 0 0 18px; }
+      button {
+        border: none;
+        border-radius: 10px;
+        padding: 10px 20px;
+        background: #00ff88;
+        color: #000;
+        font-weight: 700;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Connection Unavailable</h1>
+      <p>Ultimate Bot could not reach the server. Check your internet connection or URL and retry.</p>
+      <button onclick="retry()">Retry Connection</button>
+    </div>
+    <script>
+      function retry() {
+        const params = new URLSearchParams(location.search);
+        const target = params.get('target') || 'http://localhost:3000';
+        location.href = target;
+      }
+    </script>
+  </body>
+</html>

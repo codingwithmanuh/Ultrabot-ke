@@ -1,0 +1,2696 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { neon } from '@neondatabase/serverless';
+import { drizzle, NeonHttpDatabase } from 'drizzle-orm/neon-http';
+import { and, desc, eq, gt, or, sql as dSql } from 'drizzle-orm';
+import * as schema from './schema.js';
+import { cleanEnv, decryptSecret, encryptSecret, getDatabaseUrl, hashPassword } from '../lib/crypto.js';
+import { ActiveAiProvider, fetchProviderModels, getEnvAiProviders } from '../lib/aiRouter.js';
+import { DEFAULT_ADMIN_BOT_PROFILE, DEFAULT_CUSTOMER_BOT_PROFILE } from '../lib/botTools.js';
+import { getEnvLipwaCredentials, LipwaCredentials } from '../lib/lipwa.js';
+
+export interface UserRecord {
+  id: string;
+  email: string | null;
+  fullName: string;
+  phone: string | null;
+  passwordHash: string;
+  role: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface BotConnectionRecord {
+  id: string;
+  userId: string;
+  sessionId: string;
+  phoneNumber: string | null;
+  connectionMethod: string | null;
+  status: string;
+  pairingCode: string | null;
+  pairingCodeExpiresAt: string | null;
+  qrCode: string | null;
+  qrExpiresAt: string | null;
+  lastError: string | null;
+  firstConnectedAt: string | null;
+  lastConnectedAt: string | null;
+  lastActivityAt: string | null;
+  encryptedCreds?: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BotPersonalityRecord {
+  id: string;
+  userId: string;
+  botName: string;
+  personaPreset: string;
+  systemPrompt: string;
+  tone: string;
+  language: string;
+  responseLength: string;
+  welcomeMessage: string;
+  signature: string;
+  commandPrefix: string;
+  enableWebSearch: boolean;
+  enableUrlDownload: boolean;
+  enableGroupReplies: boolean;
+  autoReplyEnabled: boolean;
+  emergencyStop: boolean;
+  maxHistoryMessages: number;
+  modelId: string | null;
+  updatedAt: string;
+}
+
+export interface KnowledgeDocRecord {
+  id: string;
+  userId: string;
+  title: string;
+  fileName: string;
+  docType: string;
+  charCount: number;
+  contentText: string;
+  createdAt: string;
+}
+
+export interface BotMessageRecord {
+  id: string;
+  userId: string;
+  sessionId: string;
+  remoteJid: string;
+  waMessageId: string;
+  direction: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface PlanRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  priceKes: number;
+  durationDays: number;
+  monthlyMessageLimit: number;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  userId: string;
+  planId: string | null;
+  status: string;
+  trialStartedAt: string | null;
+  trialEndsAt: string | null;
+  currentPeriodStart: string | null;
+  currentPeriodEnd: string | null;
+  updatedAt: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  userId: string;
+  planId: string;
+  phone: string;
+  amountKes: number;
+  provider: string;
+  pushId: string | null;
+  receiptNumber: string | null;
+  status: string;
+  startedAtMs: string;
+  rawResponse: Record<string, unknown> | null;
+  confirmedAt: string | null;
+  createdAt: string;
+}
+
+export interface AiProviderRecord {
+  id: string;
+  name: string;
+  providerType: string;
+  baseUrl: string;
+  encryptedApiKey: string;
+  defaultModel: string;
+  priority: number;
+  enabled: boolean;
+  lastStatus: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiModelRecord {
+  id: string;
+  providerId: string | null;
+  name: string;
+  contextLength: number;
+  promptPricePerMillion: string | null;
+  completionPricePerMillion: string | null;
+  enabled: boolean;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
+export interface AiUsageRecord {
+  id: string;
+  userId: string;
+  providerId: string | null;
+  modelId: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  createdAt: string;
+}
+
+export interface WorkerJobRecord {
+  id: string;
+  type: string;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  runAfter: string;
+  lockedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorUserId: string | null;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+interface LocalDbShape {
+  users: UserRecord[];
+  sessions: SessionRecord[];
+  botConnections: BotConnectionRecord[];
+  botPersonalities: BotPersonalityRecord[];
+  botKnowledgeDocs: KnowledgeDocRecord[];
+  botMessages: BotMessageRecord[];
+  subscriptionPlans: PlanRecord[];
+  subscriptions: SubscriptionRecord[];
+  payments: PaymentRecord[];
+  aiProviders: AiProviderRecord[];
+  aiModels: AiModelRecord[];
+  aiUsage: AiUsageRecord[];
+  workerJobs: WorkerJobRecord[];
+  auditLogs: AuditLogRecord[];
+  systemSettings: Record<string, Record<string, unknown>>;
+  whatsappAuthKeys: Record<string, string>;
+}
+
+function iso(v: Date | string | null | undefined): string | null {
+  if (!v) return null;
+  return v instanceof Date ? v.toISOString() : String(v);
+}
+
+export function normalizeLoginPhone(raw: string): string {
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.startsWith('0') && digits.length === 10) return `254${digits.slice(1)}`;
+  return digits;
+}
+
+const DEFAULT_PLANS = [
+  {
+    slug: 'starter-monthly',
+    name: 'Starter Plan',
+    description: '1 WhatsApp bot, 2,500 AI replies/month, standard AI models.',
+    priceKes: 999,
+    durationDays: 30,
+    monthlyMessageLimit: 2500,
+    active: true,
+  },
+  {
+    slug: 'pro-monthly',
+    name: 'Pro Automation',
+    description: '1 WhatsApp bot, 15,000 AI replies/month, priority multi-AI routing.',
+    priceKes: 2499,
+    durationDays: 30,
+    monthlyMessageLimit: 15000,
+    active: true,
+  },
+  {
+    slug: 'enterprise-monthly',
+    name: 'Enterprise Scale',
+    description: '100,000 AI replies/month, extended chat memory & priority support.',
+    priceKes: 5999,
+    durationDays: 30,
+    monthlyMessageLimit: 100000,
+    active: true,
+  },
+];
+
+let neonDb: NeonHttpDatabase<typeof schema> | null = null;
+let neonBootstrapped = false;
+let neonBootstrapPromise: Promise<void> | null = null;
+
+function hasNeonUrl(): boolean {
+  return Boolean(getDatabaseUrl());
+}
+
+function getNeon() {
+  if (neonDb) return neonDb;
+  const sql = neon(getDatabaseUrl());
+  neonDb = drizzle(sql, { schema });
+  return neonDb;
+}
+
+async function ensureNeonTablesAndSeed() {
+  if (neonBootstrapped) return;
+  if (neonBootstrapPromise) return neonBootstrapPromise;
+  neonBootstrapPromise = (async () => {
+    const sql = neon(getDatabaseUrl());
+
+  await sql`
+    CREATE TABLE IF NOT EXISTS users (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      email text UNIQUE,
+      full_name text NOT NULL,
+      phone text UNIQUE,
+      password_hash text NOT NULL,
+      role text NOT NULL DEFAULT 'customer',
+      status text NOT NULL DEFAULT 'active',
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  // Safe auto-migration if users table existed from earlier build
+  await sql`ALTER TABLE users ALTER COLUMN email DROP NOT NULL;`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL;`;
+
+  await sql`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash text NOT NULL UNIQUE,
+      expires_at timestamptz NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_connections (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      session_id text NOT NULL UNIQUE,
+      phone_number text,
+      connection_method text DEFAULT 'pairing_code',
+      status text NOT NULL DEFAULT 'disconnected',
+      pairing_code text,
+      pairing_code_expires_at timestamptz,
+      qr_code text,
+      qr_expires_at timestamptz,
+      encrypted_creds text,
+      last_error text,
+      first_connected_at timestamptz,
+      last_connected_at timestamptz,
+      last_activity_at timestamptz,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS whatsapp_auth_keys (
+      session_id text NOT NULL,
+      key_type text NOT NULL,
+      key_id text NOT NULL,
+      encrypted_value text NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (session_id, key_type, key_id)
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS ai_providers (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      name text NOT NULL,
+      provider_type text NOT NULL DEFAULT 'openrouter',
+      base_url text NOT NULL,
+      encrypted_api_key text NOT NULL,
+      default_model text NOT NULL,
+      priority integer NOT NULL DEFAULT 1,
+      enabled boolean NOT NULL DEFAULT true,
+      last_status text DEFAULT 'configured',
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS ai_models (
+      id text PRIMARY KEY,
+      provider_id uuid REFERENCES ai_providers(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      context_length integer NOT NULL DEFAULT 0,
+      prompt_price_per_million numeric(12, 6) DEFAULT '0',
+      completion_price_per_million numeric(12, 6) DEFAULT '0',
+      enabled boolean NOT NULL DEFAULT true,
+      is_default boolean NOT NULL DEFAULT false,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`ALTER TABLE ai_models ADD COLUMN IF NOT EXISTS provider_id uuid REFERENCES ai_providers(id) ON DELETE CASCADE;`;
+
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_personalities (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      bot_name text NOT NULL DEFAULT 'Ultimate Bot',
+      persona_preset text NOT NULL DEFAULT 'smart_assistant',
+      system_prompt text NOT NULL DEFAULT 'You are Ultimate Bot, a warm, intelligent, and reliable WhatsApp assistant. Answer questions quickly and clearly, help customers explore products or pricing in KES, summarize uploaded docs or code accurately, and keep every conversation friendly and natural.',
+      tone text NOT NULL DEFAULT 'friendly',
+      language text NOT NULL DEFAULT 'Auto-detect',
+      response_length text NOT NULL DEFAULT 'balanced',
+      welcome_message text NOT NULL DEFAULT '',
+      signature text NOT NULL DEFAULT '',
+      command_prefix text NOT NULL DEFAULT '!',
+      enable_web_search boolean NOT NULL DEFAULT true,
+      enable_url_download boolean NOT NULL DEFAULT true,
+      enable_group_replies boolean NOT NULL DEFAULT false,
+      auto_reply_enabled boolean NOT NULL DEFAULT true,
+      emergency_stop boolean NOT NULL DEFAULT false,
+      max_history_messages integer NOT NULL DEFAULT 12,
+      model_id text,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS persona_preset text NOT NULL DEFAULT 'smart_assistant';`;
+  await sql`ALTER TABLE bot_personalities ALTER COLUMN bot_name SET DEFAULT 'Ultimate Bot';`;
+  await sql`ALTER TABLE bot_personalities ALTER COLUMN persona_preset SET DEFAULT 'smart_assistant';`;
+  await sql`ALTER TABLE bot_personalities ALTER COLUMN tone SET DEFAULT 'friendly';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS language text NOT NULL DEFAULT 'Auto-detect';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS response_length text NOT NULL DEFAULT 'balanced';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS welcome_message text NOT NULL DEFAULT '';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS signature text NOT NULL DEFAULT '';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS command_prefix text NOT NULL DEFAULT '!';`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_web_search boolean NOT NULL DEFAULT true;`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_url_download boolean NOT NULL DEFAULT true;`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_group_replies boolean NOT NULL DEFAULT false;`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_knowledge_docs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title text NOT NULL,
+      file_name text NOT NULL,
+      doc_type text NOT NULL DEFAULT 'text',
+      char_count integer NOT NULL DEFAULT 0,
+      content_text text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_knowledge_user ON bot_knowledge_docs(user_id, created_at);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_messages (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_id text NOT NULL,
+      remote_jid text NOT NULL,
+      wa_message_id text NOT NULL,
+      direction text NOT NULL,
+      content text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_bot_msg_dedup ON bot_messages(session_id, wa_message_id, direction);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS subscription_plans (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      slug text NOT NULL UNIQUE,
+      name text NOT NULL,
+      description text NOT NULL,
+      price_kes integer NOT NULL,
+      duration_days integer NOT NULL,
+      monthly_message_limit integer NOT NULL,
+      active boolean NOT NULL DEFAULT true,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      plan_id uuid REFERENCES subscription_plans(id),
+      status text NOT NULL DEFAULT 'pending_trial',
+      trial_started_at timestamptz,
+      trial_ends_at timestamptz,
+      current_period_start timestamptz,
+      current_period_end timestamptz,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS payments (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan_id uuid NOT NULL REFERENCES subscription_plans(id),
+      phone text NOT NULL,
+      amount_kes integer NOT NULL,
+      provider text NOT NULL DEFAULT 'lipwa',
+      push_id text,
+      receipt_number text UNIQUE,
+      status text NOT NULL DEFAULT 'PENDING',
+      started_at_ms text NOT NULL,
+      raw_response jsonb,
+      confirmed_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS ai_usage (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_id uuid,
+      model_id text NOT NULL,
+      prompt_tokens integer NOT NULL DEFAULT 0,
+      completion_tokens integer NOT NULL DEFAULT 0,
+      total_tokens integer NOT NULL DEFAULT 0,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS provider_id uuid;`;
+
+  await sql`
+    CREATE TABLE IF NOT EXISTS worker_jobs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      type text NOT NULL,
+      payload jsonb NOT NULL,
+      status text NOT NULL DEFAULT 'pending',
+      attempts integer NOT NULL DEFAULT 0,
+      max_attempts integer NOT NULL DEFAULT 5,
+      run_after timestamptz NOT NULL DEFAULT now(),
+      locked_at timestamptz,
+      last_error text,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      actor_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+      action text NOT NULL,
+      target_type text NOT NULL,
+      target_id text,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key text PRIMARY KEY,
+      value jsonb NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+
+  const db = getNeon();
+  const plans = await db.select().from(schema.subscriptionPlans).limit(1);
+  if (plans.length === 0) {
+    await db.insert(schema.subscriptionPlans).values(DEFAULT_PLANS);
+  }
+  neonBootstrapped = true;
+  })().catch((err) => {
+    neonBootstrapPromise = null;
+    throw err;
+  });
+  return neonBootstrapPromise;
+}
+
+function getLocalDbPath(): string {
+  const dir = process.env.VERCEL ? '/tmp/.data' : path.resolve(process.cwd(), '.data');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, 'ultimate-bot-db.json');
+}
+
+function readLocalDb(): LocalDbShape {
+  const filePath = getLocalDbPath();
+  let data: LocalDbShape | null = null;
+  if (fs.existsSync(filePath)) {
+    try {
+      data = JSON.parse(fs.readFileSync(filePath, 'utf8')) as LocalDbShape;
+      if (!data.aiProviders) data.aiProviders = [];
+      if (!data.botKnowledgeDocs) data.botKnowledgeDocs = [];
+      if (!data.systemSettings) data.systemSettings = {};
+      if (!data.whatsappAuthKeys) data.whatsappAuthKeys = {};
+      for (const p of data.botPersonalities) {
+        if (!p.personaPreset) p.personaPreset = 'sales';
+        if (!p.language) p.language = 'Auto-detect';
+        if (!p.responseLength) p.responseLength = 'balanced';
+        if (p.welcomeMessage === undefined) p.welcomeMessage = '';
+        if (p.signature === undefined) p.signature = '';
+        if (!p.commandPrefix) p.commandPrefix = '!';
+        if (p.enableWebSearch === undefined) p.enableWebSearch = true;
+        if (p.enableUrlDownload === undefined) p.enableUrlDownload = true;
+        if (p.enableGroupReplies === undefined) p.enableGroupReplies = false;
+      }
+    } catch {
+      data = null;
+    }
+  }
+  if (!data) {
+    const now = new Date().toISOString();
+    data = {
+      users: [],
+      sessions: [],
+      botConnections: [],
+      botPersonalities: [],
+      botKnowledgeDocs: [],
+      botMessages: [],
+      subscriptionPlans: DEFAULT_PLANS.map((p) => ({
+        id: crypto.randomUUID(),
+        ...p,
+        createdAt: now,
+      })),
+      subscriptions: [],
+      payments: [],
+      aiProviders: [],
+      aiModels: [],
+      aiUsage: [],
+      workerJobs: [],
+      auditLogs: [],
+      systemSettings: {},
+      whatsappAuthKeys: {},
+    };
+    writeLocalDb(data);
+  }
+  return data;
+}
+
+function writeLocalDb(data: LocalDbShape) {
+  const filePath = getLocalDbPath();
+  const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+export const store = {
+  mode(): 'neon' | 'local' {
+    return hasNeonUrl() ? 'neon' : 'local';
+  },
+
+  async init() {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+    } else {
+      readLocalDb();
+    }
+    await this.syncEnvAiProviders().catch((err) =>
+      console.error('[Ultimate Bot] .env AI sync warning:', err)
+    );
+  },
+
+  async findUserByIdentifier(identifier: string): Promise<UserRecord | null> {
+    const trimmed = identifier.trim();
+    const isEmail = trimmed.includes('@');
+    const normEmail = trimmed.toLowerCase();
+    const normPhone = normalizeLoginPhone(trimmed);
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.users)
+        .where(
+          isEmail
+            ? eq(schema.users.email, normEmail)
+            : or(eq(schema.users.phone, normPhone), eq(schema.users.phone, trimmed))
+        )
+        .limit(1);
+      const u = rows[0];
+      if (!u) return null;
+      return { ...u, createdAt: u.createdAt.toISOString(), updatedAt: u.updatedAt.toISOString() };
+    }
+
+    const db = readLocalDb();
+    return (
+      db.users.find((u) =>
+        isEmail ? u.email === normEmail : u.phone === normPhone || u.phone === trimmed
+      ) ?? null
+    );
+  },
+
+  async hasAdminUser(): Promise<boolean> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(eq(schema.users.role, 'admin'))
+        .limit(1);
+      return rows.length > 0;
+    }
+    return readLocalDb().users.some((u) => u.role === 'admin');
+  },
+
+  async createUserWorkspace(input: {
+    email?: string | null;
+    fullName?: string;
+    phone: string;
+    passwordHash: string;
+    role: 'customer' | 'admin';
+  }): Promise<UserRecord> {
+    const normPhone = normalizeLoginPhone(input.phone);
+    const normEmail = input.email ? input.email.toLowerCase().trim() : null;
+    const displayName = input.fullName?.trim() || `+${normPhone}`;
+    const sessionId = `wa_${crypto.randomBytes(6).toString('hex')}_${Date.now().toString(36)}`;
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [created] = await db
+        .insert(schema.users)
+        .values({
+          email: normEmail,
+          fullName: displayName,
+          phone: normPhone,
+          passwordHash: input.passwordHash,
+          role: input.role,
+          status: 'active',
+        })
+        .returning();
+
+      await db.insert(schema.botConnections).values({
+        userId: created.id,
+        sessionId,
+        phoneNumber: normPhone,
+        status: 'disconnected',
+      });
+      const defaultProfile =
+        input.role === 'admin' ? DEFAULT_ADMIN_BOT_PROFILE : DEFAULT_CUSTOMER_BOT_PROFILE;
+      await db.insert(schema.botPersonalities).values({
+        userId: created.id,
+        botName: defaultProfile.botName,
+        personaPreset: defaultProfile.personaPreset,
+        systemPrompt: defaultProfile.systemPrompt,
+        tone: defaultProfile.tone,
+        modelId: 'auto',
+      });
+      await db.insert(schema.subscriptions).values({
+        userId: created.id,
+        status: 'pending_trial',
+      });
+      return {
+        ...created,
+        createdAt: created.createdAt.toISOString(),
+        updatedAt: created.updatedAt.toISOString(),
+      };
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const user: UserRecord = {
+      id: crypto.randomUUID(),
+      email: normEmail,
+      fullName: displayName,
+      phone: normPhone,
+      passwordHash: input.passwordHash,
+      role: input.role,
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.users.push(user);
+    db.botConnections.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      sessionId,
+      phoneNumber: normPhone,
+      connectionMethod: 'pairing_code',
+      status: 'disconnected',
+      pairingCode: null,
+      pairingCodeExpiresAt: null,
+      qrCode: null,
+      qrExpiresAt: null,
+      lastError: null,
+      firstConnectedAt: null,
+      lastConnectedAt: null,
+      lastActivityAt: null,
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    const defaultProfile =
+      input.role === 'admin' ? DEFAULT_ADMIN_BOT_PROFILE : DEFAULT_CUSTOMER_BOT_PROFILE;
+    db.botPersonalities.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      botName: defaultProfile.botName,
+      personaPreset: defaultProfile.personaPreset,
+      systemPrompt: defaultProfile.systemPrompt,
+      tone: defaultProfile.tone,
+      language: 'Auto-detect',
+      responseLength: 'balanced',
+      welcomeMessage: '',
+      signature: '',
+      commandPrefix: '!',
+      enableWebSearch: true,
+      enableUrlDownload: true,
+      enableGroupReplies: false,
+      autoReplyEnabled: true,
+      emergencyStop: false,
+      maxHistoryMessages: 12,
+      modelId: 'auto',
+      updatedAt: now,
+    });
+    db.subscriptions.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      planId: null,
+      status: 'pending_trial',
+      trialStartedAt: null,
+      trialEndsAt: null,
+      currentPeriodStart: null,
+      currentPeriodEnd: null,
+      updatedAt: now,
+    });
+    writeLocalDb(db);
+    return user;
+  },
+
+  async createSession(userId: string, tokenHash: string, expiresAt: Date): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().insert(schema.sessions).values({ userId, tokenHash, expiresAt });
+      return;
+    }
+    const db = readLocalDb();
+    db.sessions.push({
+      id: crypto.randomUUID(),
+      userId,
+      tokenHash,
+      expiresAt: expiresAt.toISOString(),
+      createdAt: new Date().toISOString(),
+    });
+    writeLocalDb(db);
+  },
+
+  async deleteSessionByHash(tokenHash: string): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().delete(schema.sessions).where(eq(schema.sessions.tokenHash, tokenHash));
+      return;
+    }
+    const db = readLocalDb();
+    db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
+    writeLocalDb(db);
+  },
+
+  async findUserBySessionHash(tokenHash: string): Promise<UserRecord | null> {
+    const now = new Date();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select({ user: schema.users })
+        .from(schema.sessions)
+        .innerJoin(schema.users, eq(schema.sessions.userId, schema.users.id))
+        .where(and(eq(schema.sessions.tokenHash, tokenHash), gt(schema.sessions.expiresAt, now)))
+        .limit(1);
+      const u = rows[0]?.user;
+      if (!u || u.status !== 'active') return null;
+      return { ...u, createdAt: u.createdAt.toISOString(), updatedAt: u.updatedAt.toISOString() };
+    }
+    const db = readLocalDb();
+    const sess = db.sessions.find((s) => s.tokenHash === tokenHash && new Date(s.expiresAt) > now);
+    if (!sess) return null;
+    const u = db.users.find((x) => x.id === sess.userId);
+    if (!u || u.status !== 'active') return null;
+    return u;
+  },
+
+  async getOrCreateBotConnection(userId: string): Promise<BotConnectionRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      let rows = await db
+        .select()
+        .from(schema.botConnections)
+        .where(eq(schema.botConnections.userId, userId))
+        .limit(1);
+      if (rows.length === 0) {
+        const sessionId = `wa_${crypto.randomBytes(6).toString('hex')}_${Date.now().toString(36)}`;
+        rows = await db
+          .insert(schema.botConnections)
+          .values({ userId, sessionId, status: 'disconnected' })
+          .returning();
+      }
+      const c = rows[0];
+      return {
+        id: c.id,
+        userId: c.userId,
+        sessionId: c.sessionId,
+        phoneNumber: c.phoneNumber,
+        connectionMethod: c.connectionMethod,
+        status: c.status,
+        pairingCode: c.pairingCode,
+        pairingCodeExpiresAt: iso(c.pairingCodeExpiresAt),
+        qrCode: c.qrCode,
+        qrExpiresAt: iso(c.qrExpiresAt),
+        lastError: c.lastError,
+        firstConnectedAt: iso(c.firstConnectedAt),
+        lastConnectedAt: iso(c.lastConnectedAt),
+        lastActivityAt: iso(c.lastActivityAt),
+        metadata: c.metadata,
+        createdAt: c.createdAt.toISOString(),
+        updatedAt: c.updatedAt.toISOString(),
+      };
+    }
+
+    const db = readLocalDb();
+    let conn = db.botConnections.find((c) => c.userId === userId);
+    if (!conn) {
+      const now = new Date().toISOString();
+      conn = {
+        id: crypto.randomUUID(),
+        userId,
+        sessionId: `wa_${crypto.randomBytes(6).toString('hex')}_${Date.now().toString(36)}`,
+        phoneNumber: null,
+        connectionMethod: 'pairing_code',
+        status: 'disconnected',
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        qrCode: null,
+        qrExpiresAt: null,
+        lastError: null,
+        firstConnectedAt: null,
+        lastConnectedAt: null,
+        lastActivityAt: null,
+        metadata: {},
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.botConnections.push(conn);
+      writeLocalDb(db);
+    }
+    return conn;
+  },
+
+  async updateBotConnection(
+    userId: string,
+    patch: Partial<{
+      status: string;
+      connectionMethod: string;
+      phoneNumber: string | null;
+      pairingCode: string | null;
+      pairingCodeExpiresAt: Date | null;
+      qrCode: string | null;
+      qrExpiresAt: Date | null;
+      lastError: string | null;
+      metadata: Record<string, unknown>;
+    }>
+  ): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.botConnections)
+        .set({ ...patch, updatedAt: new Date() })
+        .where(eq(schema.botConnections.userId, userId));
+      return;
+    }
+    const db = readLocalDb();
+    const conn = db.botConnections.find((c) => c.userId === userId);
+    if (!conn) return;
+    if (patch.status !== undefined) conn.status = patch.status;
+    if (patch.connectionMethod !== undefined) conn.connectionMethod = patch.connectionMethod;
+    if (patch.phoneNumber !== undefined) conn.phoneNumber = patch.phoneNumber;
+    if (patch.pairingCode !== undefined) conn.pairingCode = patch.pairingCode;
+    if (patch.pairingCodeExpiresAt !== undefined) conn.pairingCodeExpiresAt = iso(patch.pairingCodeExpiresAt);
+    if (patch.qrCode !== undefined) conn.qrCode = patch.qrCode;
+    if (patch.qrExpiresAt !== undefined) conn.qrExpiresAt = iso(patch.qrExpiresAt);
+    if (patch.lastError !== undefined) conn.lastError = patch.lastError;
+    if (patch.metadata !== undefined) conn.metadata = patch.metadata;
+    conn.updatedAt = new Date().toISOString();
+    writeLocalDb(db);
+  },
+
+  async getBotUserStatus(userId: string): Promise<{ role: string; status: string } | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select({ role: schema.users.role, status: schema.users.status })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId))
+        .limit(1);
+      return row ?? null;
+    }
+    const u = readLocalDb().users.find((x) => x.id === userId);
+    return u ? { role: u.role, status: u.status } : null;
+  },
+
+  async listAiProviders(): Promise<ActiveAiProvider[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon().select().from(schema.aiProviders).orderBy(schema.aiProviders.priority);
+      return rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        providerType: r.providerType,
+        baseUrl: r.baseUrl,
+        encryptedApiKey: r.encryptedApiKey,
+        defaultModel: r.defaultModel,
+        priority: r.priority,
+        enabled: r.enabled,
+      }));
+    }
+    return [...readLocalDb().aiProviders].sort((a, b) => a.priority - b.priority);
+  },
+
+  async addAiProvider(input: {
+    name: string;
+    providerType: string;
+    baseUrl: string;
+    apiKey: string;
+    defaultModel: string;
+    priority: number;
+    models: Array<{
+      id: string;
+      name: string;
+      contextLength: number;
+      promptPricePerMillion: string;
+      completionPricePerMillion: string;
+    }>;
+  }): Promise<AiProviderRecord> {
+    const encryptedApiKey = encryptSecret(input.apiKey);
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [created] = await db
+        .insert(schema.aiProviders)
+        .values({
+          name: input.name,
+          providerType: input.providerType,
+          baseUrl: input.baseUrl,
+          encryptedApiKey,
+          defaultModel: input.defaultModel,
+          priority: input.priority,
+          enabled: true,
+          lastStatus: 'active',
+        })
+        .returning();
+
+      for (const m of input.models) {
+        await db
+          .insert(schema.aiModels)
+          .values({
+            id: m.id,
+            providerId: created.id,
+            name: m.name,
+            contextLength: m.contextLength,
+            promptPricePerMillion: m.promptPricePerMillion,
+            completionPricePerMillion: m.completionPricePerMillion,
+            enabled: true,
+          })
+          .onConflictDoUpdate({
+            target: schema.aiModels.id,
+            set: {
+              providerId: created.id,
+              name: m.name,
+              contextLength: m.contextLength,
+              enabled: true,
+              updatedAt: new Date(),
+            },
+          });
+      }
+
+      return {
+        ...created,
+        createdAt: created.createdAt.toISOString(),
+        updatedAt: created.updatedAt.toISOString(),
+      };
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const provider: AiProviderRecord = {
+      id: crypto.randomUUID(),
+      name: input.name,
+      providerType: input.providerType,
+      baseUrl: input.baseUrl,
+      encryptedApiKey,
+      defaultModel: input.defaultModel,
+      priority: input.priority,
+      enabled: true,
+      lastStatus: 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.aiProviders.push(provider);
+
+    for (const m of input.models) {
+      const existing = db.aiModels.find((x) => x.id === m.id);
+      if (existing) {
+        existing.providerId = provider.id;
+        existing.name = m.name;
+        existing.contextLength = m.contextLength;
+        existing.enabled = true;
+        existing.updatedAt = now;
+      } else {
+        db.aiModels.push({
+          ...m,
+          providerId: provider.id,
+          enabled: true,
+          isDefault: db.aiModels.length === 0,
+          updatedAt: now,
+        });
+      }
+    }
+    writeLocalDb(db);
+    return provider;
+  },
+
+  async syncAiProviderModels(
+    providerId: string,
+    models: Array<{
+      id: string;
+      name: string;
+      contextLength: number;
+      promptPricePerMillion: string;
+      completionPricePerMillion: string;
+    }>
+  ): Promise<number> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      for (const m of models) {
+        await db
+          .insert(schema.aiModels)
+          .values({
+            id: m.id,
+            providerId,
+            name: m.name,
+            contextLength: m.contextLength,
+            promptPricePerMillion: m.promptPricePerMillion,
+            completionPricePerMillion: m.completionPricePerMillion,
+            enabled: true,
+          })
+          .onConflictDoUpdate({
+            target: schema.aiModels.id,
+            set: {
+              providerId,
+              name: m.name,
+              contextLength: m.contextLength,
+              enabled: true,
+              updatedAt: new Date(),
+            },
+          });
+      }
+      return models.length;
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    for (const m of models) {
+      const existing = db.aiModels.find((x) => x.id === m.id);
+      if (existing) {
+        existing.providerId = providerId;
+        existing.name = m.name;
+        existing.contextLength = m.contextLength;
+        existing.enabled = true;
+        existing.updatedAt = now;
+      } else {
+        db.aiModels.push({
+          ...m,
+          providerId,
+          enabled: true,
+          isDefault: db.aiModels.length === 0,
+          updatedAt: now,
+        });
+      }
+    }
+    writeLocalDb(db);
+    return models.length;
+  },
+
+  async addCustomAiModel(input: { id: string; name: string; providerId: string | null }) {
+    const cleanId = input.id.trim();
+    const cleanName = input.name.trim() || cleanId;
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .insert(schema.aiModels)
+        .values({
+          id: cleanId,
+          providerId: input.providerId,
+          name: cleanName,
+          contextLength: 128000,
+          promptPricePerMillion: '0',
+          completionPricePerMillion: '0',
+          enabled: true,
+        })
+        .onConflictDoUpdate({
+          target: schema.aiModels.id,
+          set: {
+            providerId: input.providerId,
+            name: cleanName,
+            enabled: true,
+            updatedAt: new Date(),
+          },
+        });
+      return;
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const existing = db.aiModels.find((x) => x.id === cleanId);
+    if (existing) {
+      existing.providerId = input.providerId;
+      existing.name = cleanName;
+      existing.enabled = true;
+      existing.updatedAt = now;
+    } else {
+      db.aiModels.push({
+        id: cleanId,
+        providerId: input.providerId,
+        name: cleanName,
+        contextLength: 128000,
+        promptPricePerMillion: '0',
+        completionPricePerMillion: '0',
+        enabled: true,
+        isDefault: db.aiModels.length === 0,
+        updatedAt: now,
+      });
+    }
+    writeLocalDb(db);
+  },
+
+  async toggleAiProvider(id: string, enabled: boolean) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.aiProviders)
+        .set({ enabled, updatedAt: new Date() })
+        .where(eq(schema.aiProviders.id, id));
+      return;
+    }
+    const db = readLocalDb();
+    const p = db.aiProviders.find((x) => x.id === id);
+    if (p) {
+      p.enabled = enabled;
+      p.updatedAt = new Date().toISOString();
+      writeLocalDb(db);
+    }
+  },
+
+  async deleteAiProvider(id: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().delete(schema.aiProviders).where(eq(schema.aiProviders.id, id));
+      return;
+    }
+    const db = readLocalDb();
+    db.aiProviders = db.aiProviders.filter((x) => x.id !== id);
+    db.aiModels = db.aiModels.filter((m) => m.providerId !== id);
+    writeLocalDb(db);
+  },
+
+  async getModelProviderId(modelId: string | null | undefined): Promise<string | null> {
+    if (!modelId || modelId === 'auto') return null;
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [m] = await getNeon()
+        .select({ providerId: schema.aiModels.providerId })
+        .from(schema.aiModels)
+        .where(eq(schema.aiModels.id, modelId))
+        .limit(1);
+      return m?.providerId ?? null;
+    }
+    const m = readLocalDb().aiModels.find((x) => x.id === modelId);
+    return m?.providerId ?? null;
+  },
+
+  async getLipwaCredentials(): Promise<LipwaCredentials | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.systemSettings)
+        .where(eq(schema.systemSettings.key, 'lipwa_config'))
+        .limit(1);
+      if (row?.value?.email && row?.value?.encryptedPassword && row?.value?.channelId) {
+        try {
+          return {
+            email: String(row.value.email),
+            password: decryptSecret(String(row.value.encryptedPassword)),
+            channelId: String(row.value.channelId),
+          };
+        } catch {
+          // fall back to env
+        }
+      }
+      return getEnvLipwaCredentials();
+    }
+
+    const db = readLocalDb();
+    const cfg = db.systemSettings.lipwa_config;
+    if (cfg?.email && cfg?.encryptedPassword && cfg?.channelId) {
+      try {
+        return {
+          email: String(cfg.email),
+          password: decryptSecret(String(cfg.encryptedPassword)),
+          channelId: String(cfg.channelId),
+        };
+      } catch {
+        // fall back to env
+      }
+    }
+    return getEnvLipwaCredentials();
+  },
+
+  async saveLipwaCredentials(creds: LipwaCredentials) {
+    const value = {
+      email: creds.email.trim(),
+      encryptedPassword: encryptSecret(creds.password),
+      channelId: creds.channelId.trim(),
+    };
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .insert(schema.systemSettings)
+        .values({ key: 'lipwa_config', value, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.systemSettings.key,
+          set: { value, updatedAt: new Date() },
+        });
+      return;
+    }
+    const db = readLocalDb();
+    db.systemSettings.lipwa_config = value;
+    writeLocalDb(db);
+  },
+
+  async getBotDashboard(userId: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      let [personality] = await db
+        .select()
+        .from(schema.botPersonalities)
+        .where(eq(schema.botPersonalities.userId, userId))
+        .limit(1);
+      if (!personality) {
+        const [uRow] = await db
+          .select({ role: schema.users.role })
+          .from(schema.users)
+          .where(eq(schema.users.id, userId))
+          .limit(1);
+        const def =
+          uRow?.role === 'admin' ? DEFAULT_ADMIN_BOT_PROFILE : DEFAULT_CUSTOMER_BOT_PROFILE;
+        [personality] = await db
+          .insert(schema.botPersonalities)
+          .values({
+            userId,
+            botName: def.botName,
+            personaPreset: def.personaPreset,
+            systemPrompt: def.systemPrompt,
+            tone: def.tone,
+            modelId: 'auto',
+          })
+          .returning();
+      }
+      let [sub] = await db
+        .select()
+        .from(schema.subscriptions)
+        .where(eq(schema.subscriptions.userId, userId))
+        .limit(1);
+      if (!sub) {
+        [sub] = await db
+          .insert(schema.subscriptions)
+          .values({ userId, status: 'pending_trial' })
+          .returning();
+      }
+      const models = await db.select().from(schema.aiModels).where(eq(schema.aiModels.enabled, true));
+      const activeProviders = await db
+        .select({ id: schema.aiProviders.id, name: schema.aiProviders.name, defaultModel: schema.aiProviders.defaultModel })
+        .from(schema.aiProviders)
+        .where(eq(schema.aiProviders.enabled, true));
+
+      const messages = await db
+        .select()
+        .from(schema.botMessages)
+        .where(eq(schema.botMessages.userId, userId))
+        .orderBy(desc(schema.botMessages.createdAt))
+        .limit(25);
+      return {
+        personality: { ...personality, updatedAt: personality.updatedAt.toISOString() },
+        subscription: {
+          ...sub,
+          trialStartedAt: iso(sub.trialStartedAt),
+          trialEndsAt: iso(sub.trialEndsAt),
+          currentPeriodStart: iso(sub.currentPeriodStart),
+          currentPeriodEnd: iso(sub.currentPeriodEnd),
+          updatedAt: sub.updatedAt.toISOString(),
+        },
+        models: models.map((m) => ({ ...m, updatedAt: m.updatedAt.toISOString() })),
+        activeProviderCount: activeProviders.length,
+        recentMessages: messages.map((m) => ({ ...m, createdAt: m.createdAt.toISOString() })),
+      };
+    }
+
+    const db = readLocalDb();
+    let personality = db.botPersonalities.find((p) => p.userId === userId);
+    if (!personality) {
+      const uRow = db.users.find((u) => u.id === userId);
+      const def = uRow?.role === 'admin' ? DEFAULT_ADMIN_BOT_PROFILE : DEFAULT_CUSTOMER_BOT_PROFILE;
+      personality = {
+        id: crypto.randomUUID(),
+        userId,
+        botName: def.botName,
+        personaPreset: def.personaPreset,
+        systemPrompt: def.systemPrompt,
+        tone: def.tone,
+        language: 'Auto-detect',
+        responseLength: 'balanced',
+        welcomeMessage: '',
+        signature: '',
+        commandPrefix: '!',
+        enableWebSearch: true,
+        enableUrlDownload: true,
+        enableGroupReplies: false,
+        autoReplyEnabled: true,
+        emergencyStop: false,
+        maxHistoryMessages: 12,
+        modelId: 'auto',
+        updatedAt: new Date().toISOString(),
+      };
+      db.botPersonalities.push(personality);
+      writeLocalDb(db);
+    }
+    let sub = db.subscriptions.find((s) => s.userId === userId);
+    if (!sub) {
+      sub = {
+        id: crypto.randomUUID(),
+        userId,
+        planId: null,
+        status: 'pending_trial',
+        trialStartedAt: null,
+        trialEndsAt: null,
+        currentPeriodStart: null,
+        currentPeriodEnd: null,
+        updatedAt: new Date().toISOString(),
+      };
+      db.subscriptions.push(sub);
+      writeLocalDb(db);
+    }
+    return {
+      personality,
+      subscription: sub,
+      models: db.aiModels.filter((m) => m.enabled),
+      activeProviderCount: db.aiProviders.filter((p) => p.enabled).length,
+      recentMessages: db.botMessages
+        .filter((m) => m.userId === userId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 25),
+    };
+  },
+
+  async updateBotPersonality(
+    userId: string,
+    patch: Partial<{
+      botName: string;
+      personaPreset: string;
+      systemPrompt: string;
+      tone: string;
+      language: string;
+      responseLength: string;
+      welcomeMessage: string;
+      signature: string;
+      commandPrefix: string;
+      enableWebSearch: boolean;
+      enableUrlDownload: boolean;
+      enableGroupReplies: boolean;
+      autoReplyEnabled: boolean;
+      emergencyStop: boolean;
+      maxHistoryMessages: number;
+      modelId: string;
+    }>
+  ): Promise<BotPersonalityRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      if (patch.modelId && patch.modelId !== 'auto') {
+        const [m] = await db
+          .select({ id: schema.aiModels.id })
+          .from(schema.aiModels)
+          .where(and(eq(schema.aiModels.id, patch.modelId), eq(schema.aiModels.enabled, true)))
+          .limit(1);
+        if (!m) throw new Error('Selected AI model is not enabled');
+      }
+      const [updated] = await db
+        .update(schema.botPersonalities)
+        .set({ ...patch, updatedAt: new Date() })
+        .where(eq(schema.botPersonalities.userId, userId))
+        .returning();
+      return { ...updated, updatedAt: updated.updatedAt.toISOString() };
+    }
+
+    const db = readLocalDb();
+    if (
+      patch.modelId &&
+      patch.modelId !== 'auto' &&
+      !db.aiModels.some((m) => m.id === patch.modelId && m.enabled)
+    ) {
+      throw new Error('Selected AI model is not enabled');
+    }
+    const p = db.botPersonalities.find((x) => x.userId === userId);
+    if (!p) throw new Error('Personality profile not found');
+    Object.assign(p, patch, { updatedAt: new Date().toISOString() });
+    writeLocalDb(db);
+    return p;
+  },
+
+  async recordAiUsage(input: {
+    userId: string;
+    providerId: string | null;
+    modelId: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  }) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().insert(schema.aiUsage).values(input);
+      return;
+    }
+    const db = readLocalDb();
+    db.aiUsage.push({
+      id: crypto.randomUUID(),
+      ...input,
+      createdAt: new Date().toISOString(),
+    });
+    writeLocalDb(db);
+  },
+
+  async getBillingData(userId: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const plans = await db
+        .select()
+        .from(schema.subscriptionPlans)
+        .where(eq(schema.subscriptionPlans.active, true))
+        .orderBy(schema.subscriptionPlans.priceKes);
+      const [sub] = await db
+        .select()
+        .from(schema.subscriptions)
+        .where(eq(schema.subscriptions.userId, userId))
+        .limit(1);
+      const payHistory = await db
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.userId, userId))
+        .orderBy(desc(schema.payments.createdAt))
+        .limit(20);
+      return {
+        plans: plans.map((p) => ({ ...p, createdAt: p.createdAt.toISOString() })),
+        subscription: sub
+          ? {
+              ...sub,
+              trialStartedAt: iso(sub.trialStartedAt),
+              trialEndsAt: iso(sub.trialEndsAt),
+              currentPeriodStart: iso(sub.currentPeriodStart),
+              currentPeriodEnd: iso(sub.currentPeriodEnd),
+              updatedAt: sub.updatedAt.toISOString(),
+            }
+          : null,
+        payments: payHistory.map((p) => ({
+          ...p,
+          confirmedAt: iso(p.confirmedAt),
+          createdAt: p.createdAt.toISOString(),
+        })),
+      };
+    }
+
+    const db = readLocalDb();
+    return {
+      plans: db.subscriptionPlans.filter((p) => p.active).sort((a, b) => a.priceKes - b.priceKes),
+      subscription: db.subscriptions.find((s) => s.userId === userId) ?? null,
+      payments: db.payments
+        .filter((p) => p.userId === userId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 20),
+    };
+  },
+
+  async getPlanById(planId: string): Promise<PlanRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [p] = await getNeon()
+        .select()
+        .from(schema.subscriptionPlans)
+        .where(eq(schema.subscriptionPlans.id, planId))
+        .limit(1);
+      return p ? { ...p, createdAt: p.createdAt.toISOString() } : null;
+    }
+    return readLocalDb().subscriptionPlans.find((p) => p.id === planId) ?? null;
+  },
+
+  async createPlan(input: {
+    name: string;
+    description: string;
+    priceKes: number;
+    durationDays: number;
+    monthlyMessageLimit: number;
+  }): Promise<PlanRecord> {
+    const slug = `${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [p] = await getNeon()
+        .insert(schema.subscriptionPlans)
+        .values({ ...input, slug, active: true })
+        .returning();
+      return { ...p, createdAt: p.createdAt.toISOString() };
+    }
+    const db = readLocalDb();
+    const plan: PlanRecord = {
+      id: crypto.randomUUID(),
+      slug,
+      ...input,
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    db.subscriptionPlans.push(plan);
+    writeLocalDb(db);
+    return plan;
+  },
+
+  async createPendingPaymentAndJob(input: {
+    userId: string;
+    planId: string;
+    durationDays: number;
+    phone: string;
+    amountKes: number;
+    pushId: string;
+    startedAtMs: string;
+  }): Promise<PaymentRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [payment] = await db
+        .insert(schema.payments)
+        .values({
+          userId: input.userId,
+          planId: input.planId,
+          phone: input.phone,
+          amountKes: input.amountKes,
+          provider: 'lipwa',
+          pushId: input.pushId,
+          status: 'PENDING',
+          startedAtMs: input.startedAtMs,
+        })
+        .returning();
+
+      await db.insert(schema.workerJobs).values({
+        type: 'LIPWA_POLL',
+        payload: {
+          paymentId: payment.id,
+          userId: input.userId,
+          planId: input.planId,
+          durationDays: input.durationDays,
+          phone: input.phone,
+          amountKes: input.amountKes,
+          pushId: input.pushId,
+          startedAtMs: input.startedAtMs,
+        },
+        status: 'pending',
+      });
+
+      return {
+        ...payment,
+        confirmedAt: iso(payment.confirmedAt),
+        createdAt: payment.createdAt.toISOString(),
+      };
+    }
+
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const payment: PaymentRecord = {
+      id: crypto.randomUUID(),
+      userId: input.userId,
+      planId: input.planId,
+      phone: input.phone,
+      amountKes: input.amountKes,
+      provider: 'lipwa',
+      pushId: input.pushId,
+      receiptNumber: null,
+      status: 'PENDING',
+      startedAtMs: input.startedAtMs,
+      rawResponse: null,
+      confirmedAt: null,
+      createdAt: now,
+    };
+    db.payments.push(payment);
+    db.workerJobs.push({
+      id: crypto.randomUUID(),
+      type: 'LIPWA_POLL',
+      payload: { ...input, paymentId: payment.id },
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 5,
+      runAfter: now,
+      lockedAt: null,
+      lastError: null,
+      createdAt: now,
+    });
+    writeLocalDb(db);
+    return payment;
+  },
+
+  async findPaymentForUser(paymentId: string, userId: string): Promise<PaymentRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [p] = await getNeon()
+        .select()
+        .from(schema.payments)
+        .where(and(eq(schema.payments.id, paymentId), eq(schema.payments.userId, userId)))
+        .limit(1);
+      return p
+        ? { ...p, confirmedAt: iso(p.confirmedAt), createdAt: p.createdAt.toISOString() }
+        : null;
+    }
+    return readLocalDb().payments.find((p) => p.id === paymentId && p.userId === userId) ?? null;
+  },
+
+  async confirmPaymentAndActivateSub(input: {
+    paymentId: string;
+    userId: string;
+    planId: string;
+    durationDays: number;
+    receiptNumber: string;
+    rawResponse: Record<string, unknown>;
+  }): Promise<boolean> {
+    const now = new Date();
+    const periodEnd = new Date(now.getTime() + input.durationDays * 86400 * 1000);
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const existingReceipt = await db
+        .select({ id: schema.payments.id })
+        .from(schema.payments)
+        .where(eq(schema.payments.receiptNumber, input.receiptNumber))
+        .limit(1);
+      if (existingReceipt.length > 0) return false;
+
+      await db
+        .update(schema.payments)
+        .set({
+          status: 'CONFIRMED',
+          receiptNumber: input.receiptNumber,
+          rawResponse: input.rawResponse,
+          confirmedAt: now,
+        })
+        .where(and(eq(schema.payments.id, input.paymentId), eq(schema.payments.status, 'PENDING')));
+
+      await db
+        .update(schema.subscriptions)
+        .set({
+          planId: input.planId,
+          status: 'active',
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          updatedAt: now,
+        })
+        .where(eq(schema.subscriptions.userId, input.userId));
+      return true;
+    }
+
+    const db = readLocalDb();
+    if (db.payments.some((p) => p.receiptNumber === input.receiptNumber)) return false;
+    const pay = db.payments.find((p) => p.id === input.paymentId && p.status === 'PENDING');
+    if (!pay) return false;
+    pay.status = 'CONFIRMED';
+    pay.receiptNumber = input.receiptNumber;
+    pay.rawResponse = input.rawResponse;
+    pay.confirmedAt = now.toISOString();
+
+    const sub = db.subscriptions.find((s) => s.userId === input.userId);
+    if (sub) {
+      sub.planId = input.planId;
+      sub.status = 'active';
+      sub.currentPeriodStart = now.toISOString();
+      sub.currentPeriodEnd = periodEnd.toISOString();
+      sub.updatedAt = now.toISOString();
+    }
+    writeLocalDb(db);
+    return true;
+  },
+
+  async markPaymentTimedOut(paymentId: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.payments)
+        .set({ status: 'TIMEOUT' })
+        .where(and(eq(schema.payments.id, paymentId), eq(schema.payments.status, 'PENDING')));
+      return;
+    }
+    const db = readLocalDb();
+    const p = db.payments.find((x) => x.id === paymentId && x.status === 'PENDING');
+    if (p) {
+      p.status = 'TIMEOUT';
+      writeLocalDb(db);
+    }
+  },
+
+  async logAudit(input: {
+    actorUserId: string | null;
+    action: string;
+    targetType: string;
+    targetId?: string | null;
+    metadata?: Record<string, unknown>;
+  }) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().insert(schema.auditLogs).values({
+        actorUserId: input.actorUserId,
+        action: input.action,
+        targetType: input.targetType,
+        targetId: input.targetId ?? null,
+        metadata: input.metadata ?? {},
+      });
+      return;
+    }
+    const db = readLocalDb();
+    db.auditLogs.push({
+      id: crypto.randomUUID(),
+      actorUserId: input.actorUserId,
+      action: input.action,
+      targetType: input.targetType,
+      targetId: input.targetId ?? null,
+      metadata: input.metadata ?? {},
+      createdAt: new Date().toISOString(),
+    });
+    writeLocalDb(db);
+  },
+
+  async getAdminOverview() {
+    const [lipwaCreds, workerUrl] = await Promise.all([this.getLipwaCredentials(), this.getWorkerUrl()]);
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const customers = await db
+        .select({
+          id: schema.users.id,
+          email: schema.users.email,
+          fullName: schema.users.fullName,
+          phone: schema.users.phone,
+          role: schema.users.role,
+          status: schema.users.status,
+          createdAt: schema.users.createdAt,
+          botStatus: schema.botConnections.status,
+          botPhone: schema.botConnections.phoneNumber,
+          lastActivityAt: schema.botConnections.lastActivityAt,
+          subStatus: schema.subscriptions.status,
+          subPlanId: schema.subscriptions.planId,
+          trialEndsAt: schema.subscriptions.trialEndsAt,
+          currentPeriodEnd: schema.subscriptions.currentPeriodEnd,
+        })
+        .from(schema.users)
+        .leftJoin(schema.botConnections, eq(schema.users.id, schema.botConnections.userId))
+        .leftJoin(schema.subscriptions, eq(schema.users.id, schema.subscriptions.userId))
+        .orderBy(desc(schema.users.createdAt));
+
+      const providers = await db.select().from(schema.aiProviders).orderBy(schema.aiProviders.priority);
+      const models = await db.select().from(schema.aiModels).orderBy(schema.aiModels.id);
+      const plans = await db.select().from(schema.subscriptionPlans).orderBy(schema.subscriptionPlans.priceKes);
+      const recentPayments = await db.select().from(schema.payments).orderBy(desc(schema.payments.createdAt)).limit(40);
+      const logs = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(50);
+      const usageRows = await db.select().from(schema.aiUsage).orderBy(desc(schema.aiUsage.createdAt)).limit(500);
+      const msgCountRes = await db.select({ count: dSql<number>`count(*)::int` }).from(schema.botMessages);
+
+      const totalTokens = usageRows.reduce((sum, u) => sum + u.totalTokens, 0);
+
+      return {
+        customers: customers.map((c) => ({
+          ...c,
+          createdAt: c.createdAt.toISOString(),
+          lastActivityAt: iso(c.lastActivityAt),
+          trialEndsAt: iso(c.trialEndsAt),
+          currentPeriodEnd: iso(c.currentPeriodEnd),
+        })),
+        providers: providers.map((p) => ({
+          id: p.id,
+          name: p.name,
+          providerType: p.providerType,
+          baseUrl: p.baseUrl,
+          defaultModel: p.defaultModel,
+          priority: p.priority,
+          enabled: p.enabled,
+          lastStatus: p.lastStatus,
+          hasKey: true,
+        })),
+        models: models.map((m) => ({ ...m, updatedAt: m.updatedAt.toISOString() })),
+        plans: plans.map((p) => ({ ...p, createdAt: p.createdAt.toISOString() })),
+        recentPayments: recentPayments.map((p) => ({
+          ...p,
+          confirmedAt: iso(p.confirmedAt),
+          createdAt: p.createdAt.toISOString(),
+        })),
+        logs: logs.map((l) => ({ ...l, createdAt: l.createdAt.toISOString() })),
+        lipwa: {
+          configured: Boolean(lipwaCreds),
+          email: lipwaCreds?.email ?? '',
+          channelId: lipwaCreds?.channelId ?? '',
+        },
+        workerUrl,
+        aiUsageSummary: {
+          totalTokens,
+          totalRequests: usageRows.length,
+          totalMessages: msgCountRes[0]?.count ?? 0,
+        },
+      };
+    }
+
+    const db = readLocalDb();
+    const customers = [...db.users]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((u) => {
+        const bot = db.botConnections.find((b) => b.userId === u.id);
+        const sub = db.subscriptions.find((s) => s.userId === u.id);
+        return {
+          id: u.id,
+          email: u.email,
+          fullName: u.fullName,
+          phone: u.phone,
+          role: u.role,
+          status: u.status,
+          createdAt: u.createdAt,
+          botStatus: bot?.status ?? null,
+          botPhone: bot?.phoneNumber ?? null,
+          lastActivityAt: bot?.lastActivityAt ?? null,
+          subStatus: sub?.status ?? null,
+          subPlanId: sub?.planId ?? null,
+          trialEndsAt: sub?.trialEndsAt ?? null,
+          currentPeriodEnd: sub?.currentPeriodEnd ?? null,
+        };
+      });
+
+    return {
+      customers,
+      providers: db.aiProviders.map((p) => ({
+        id: p.id,
+        name: p.name,
+        providerType: p.providerType,
+        baseUrl: p.baseUrl,
+        defaultModel: p.defaultModel,
+        priority: p.priority,
+        enabled: p.enabled,
+        lastStatus: p.lastStatus,
+        hasKey: true,
+      })),
+      models: [...db.aiModels].sort((a, b) => a.id.localeCompare(b.id)),
+      plans: [...db.subscriptionPlans].sort((a, b) => a.priceKes - b.priceKes),
+      recentPayments: [...db.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40),
+      logs: [...db.auditLogs].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50),
+      lipwa: {
+        configured: Boolean(lipwaCreds),
+        email: lipwaCreds?.email ?? '',
+        channelId: lipwaCreds?.channelId ?? '',
+      },
+      workerUrl,
+      aiUsageSummary: {
+        totalTokens: db.aiUsage.reduce((sum, u) => sum + u.totalTokens, 0),
+        totalRequests: db.aiUsage.length,
+        totalMessages: db.botMessages.length,
+      },
+    };
+  },
+
+  async runAdminAction(
+    act:
+      | { type: 'toggle_model'; modelId: string; enabled: boolean }
+      | { type: 'set_default_model'; modelId: string }
+      | { type: 'set_user_status'; userId: string; status: 'active' | 'suspended' }
+      | { type: 'extend_subscription'; userId: string; days: number }
+      | { type: 'assign_plan'; userId: string; planId: string }
+      | { type: 'revoke_subscription'; userId: string }
+      | { type: 'toggle_plan'; planId: string; active: boolean }
+  ) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      if (act.type === 'toggle_model') {
+        await db.update(schema.aiModels).set({ enabled: act.enabled }).where(eq(schema.aiModels.id, act.modelId));
+      } else if (act.type === 'set_default_model') {
+        await db.update(schema.aiModels).set({ isDefault: false });
+        await db
+          .update(schema.aiModels)
+          .set({ isDefault: true, enabled: true })
+          .where(eq(schema.aiModels.id, act.modelId));
+      } else if (act.type === 'set_user_status') {
+        await db
+          .update(schema.users)
+          .set({ status: act.status, updatedAt: new Date() })
+          .where(eq(schema.users.id, act.userId));
+      } else if (act.type === 'extend_subscription') {
+        const now = new Date();
+        const end = new Date(now.getTime() + act.days * 86400 * 1000);
+        await db
+          .update(schema.subscriptions)
+          .set({ status: 'active', currentPeriodStart: now, currentPeriodEnd: end, updatedAt: now })
+          .where(eq(schema.subscriptions.userId, act.userId));
+      } else if (act.type === 'assign_plan') {
+        const plan = await this.getPlanById(act.planId);
+        if (!plan) throw new Error('Plan not found');
+        const now = new Date();
+        const end = new Date(now.getTime() + plan.durationDays * 86400 * 1000);
+        await db
+          .update(schema.subscriptions)
+          .set({
+            planId: plan.id,
+            status: 'active',
+            currentPeriodStart: now,
+            currentPeriodEnd: end,
+            updatedAt: now,
+          })
+          .where(eq(schema.subscriptions.userId, act.userId));
+      } else if (act.type === 'revoke_subscription') {
+        await db
+          .update(schema.subscriptions)
+          .set({ status: 'expired', currentPeriodEnd: new Date(), updatedAt: new Date() })
+          .where(eq(schema.subscriptions.userId, act.userId));
+      } else if (act.type === 'toggle_plan') {
+        await db
+          .update(schema.subscriptionPlans)
+          .set({ active: act.active })
+          .where(eq(schema.subscriptionPlans.id, act.planId));
+      }
+      return;
+    }
+
+    const db = readLocalDb();
+    if (act.type === 'toggle_model') {
+      const m = db.aiModels.find((x) => x.id === act.modelId);
+      if (m) m.enabled = act.enabled;
+    } else if (act.type === 'set_default_model') {
+      for (const m of db.aiModels) m.isDefault = m.id === act.modelId;
+      const t = db.aiModels.find((x) => x.id === act.modelId);
+      if (t) t.enabled = true;
+    } else if (act.type === 'set_user_status') {
+      const u = db.users.find((x) => x.id === act.userId);
+      if (u) {
+        u.status = act.status;
+        u.updatedAt = new Date().toISOString();
+      }
+    } else if (act.type === 'extend_subscription') {
+      const s = db.subscriptions.find((x) => x.userId === act.userId);
+      if (s) {
+        const now = new Date();
+        s.status = 'active';
+        s.currentPeriodStart = now.toISOString();
+        s.currentPeriodEnd = new Date(now.getTime() + act.days * 86400 * 1000).toISOString();
+        s.updatedAt = now.toISOString();
+      }
+    } else if (act.type === 'assign_plan') {
+      const plan = db.subscriptionPlans.find((p) => p.id === act.planId);
+      if (!plan) throw new Error('Plan not found');
+      const s = db.subscriptions.find((x) => x.userId === act.userId);
+      if (s) {
+        const now = new Date();
+        s.planId = plan.id;
+        s.status = 'active';
+        s.currentPeriodStart = now.toISOString();
+        s.currentPeriodEnd = new Date(now.getTime() + plan.durationDays * 86400 * 1000).toISOString();
+        s.updatedAt = now.toISOString();
+      }
+    } else if (act.type === 'revoke_subscription') {
+      const s = db.subscriptions.find((x) => x.userId === act.userId);
+      if (s) {
+        s.status = 'expired';
+        s.currentPeriodEnd = new Date().toISOString();
+        s.updatedAt = new Date().toISOString();
+      }
+    } else if (act.type === 'toggle_plan') {
+      const pl = db.subscriptionPlans.find((x) => x.id === act.planId);
+      if (pl) pl.active = act.active;
+    }
+    writeLocalDb(db);
+  },
+
+  async promoteUserToAdmin(userId: string): Promise<UserRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [u] = await getNeon()
+        .update(schema.users)
+        .set({ role: 'admin', status: 'active', updatedAt: new Date() })
+        .where(eq(schema.users.id, userId))
+        .returning();
+      return u ? { ...u, createdAt: u.createdAt.toISOString(), updatedAt: u.updatedAt.toISOString() } : null;
+    }
+    const db = readLocalDb();
+    const u = db.users.find((x) => x.id === userId);
+    if (!u) return null;
+    u.role = 'admin';
+    u.status = 'active';
+    u.updatedAt = new Date().toISOString();
+    writeLocalDb(db);
+    return u;
+  },
+
+  async deleteUser(userId: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().delete(schema.users).where(eq(schema.users.id, userId));
+      return;
+    }
+    const db = readLocalDb();
+    db.users = db.users.filter((u) => u.id !== userId);
+    db.sessions = db.sessions.filter((s) => s.userId !== userId);
+    db.botConnections = db.botConnections.filter((b) => b.userId !== userId);
+    db.botPersonalities = db.botPersonalities.filter((p) => p.userId !== userId);
+    db.botMessages = db.botMessages.filter((m) => m.userId !== userId);
+    db.subscriptions = db.subscriptions.filter((s) => s.userId !== userId);
+    writeLocalDb(db);
+  },
+
+  async getWorkerUrl(): Promise<string> {
+    const envWorker = cleanEnv('WHATSAPP_WORKER_URL');
+    if (envWorker) {
+      return envWorker.replace(/\/$/, '');
+    }
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.systemSettings)
+        .where(eq(schema.systemSettings.key, 'worker_config'))
+        .limit(1);
+      return row?.value?.url ? String(row.value.url) : '';
+    }
+    const cfg = readLocalDb().systemSettings.worker_config;
+    return cfg?.url ? String(cfg.url) : '';
+  },
+
+  async saveWorkerUrl(url: string) {
+    const clean = url.trim().replace(/\/$/, '');
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .insert(schema.systemSettings)
+        .values({ key: 'worker_config', value: { url: clean }, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.systemSettings.key,
+          set: { value: { url: clean }, updatedAt: new Date() },
+        });
+      return;
+    }
+    const db = readLocalDb();
+    db.systemSettings.worker_config = { url: clean };
+    writeLocalDb(db);
+  },
+
+  async updatePlan(
+    planId: string,
+    patch: Partial<{ name: string; description: string; priceKes: number; durationDays: number; monthlyMessageLimit: number; active: boolean }>
+  ) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().update(schema.subscriptionPlans).set(patch).where(eq(schema.subscriptionPlans.id, planId));
+      return;
+    }
+    const db = readLocalDb();
+    const pl = db.subscriptionPlans.find((p) => p.id === planId);
+    if (pl) {
+      Object.assign(pl, patch);
+      writeLocalDb(db);
+    }
+  },
+
+  async deletePlan(planId: string) {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().delete(schema.subscriptionPlans).where(eq(schema.subscriptionPlans.id, planId));
+      return;
+    }
+    const db = readLocalDb();
+    db.subscriptionPlans = db.subscriptionPlans.filter((p) => p.id !== planId);
+    writeLocalDb(db);
+  },
+
+  async confirmPaymentManually(paymentId: string, receiptNumber: string): Promise<boolean> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [pay] = await getNeon()
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.id, paymentId))
+        .limit(1);
+      if (!pay || pay.status === 'CONFIRMED') return false;
+      const plan = await this.getPlanById(pay.planId);
+      return this.confirmPaymentAndActivateSub({
+        paymentId: pay.id,
+        userId: pay.userId,
+        planId: pay.planId,
+        durationDays: plan?.durationDays ?? 30,
+        receiptNumber,
+        rawResponse: { source: 'admin_manual_confirm', receiptNumber },
+      });
+    }
+    const db = readLocalDb();
+    const pay = db.payments.find((p) => p.id === paymentId);
+    if (!pay || pay.status === 'CONFIRMED') return false;
+    const plan = await this.getPlanById(pay.planId);
+    return this.confirmPaymentAndActivateSub({
+      paymentId: pay.id,
+      userId: pay.userId,
+      planId: pay.planId,
+      durationDays: plan?.durationDays ?? 30,
+      receiptNumber,
+      rawResponse: { source: 'admin_manual_confirm', receiptNumber },
+    });
+  },
+
+  // === Baileys Persistent Auth & Messaging Storage ===
+  async getWaCreds(sessionId: string): Promise<string | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select({ encryptedCreds: schema.botConnections.encryptedCreds })
+        .from(schema.botConnections)
+        .where(eq(schema.botConnections.sessionId, sessionId))
+        .limit(1);
+      return row?.encryptedCreds ?? null;
+    }
+    return readLocalDb().botConnections.find((c) => c.sessionId === sessionId)?.encryptedCreds ?? null;
+  },
+
+  async saveWaCreds(sessionId: string, encryptedCreds: string): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.botConnections)
+        .set({ encryptedCreds, updatedAt: new Date() })
+        .where(eq(schema.botConnections.sessionId, sessionId));
+      return;
+    }
+    const db = readLocalDb();
+    const conn = db.botConnections.find((c) => c.sessionId === sessionId);
+    if (conn) {
+      conn.encryptedCreds = encryptedCreds;
+      conn.updatedAt = new Date().toISOString();
+      writeLocalDb(db);
+    }
+  },
+
+  async clearWaAuthState(sessionId: string): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      await db.delete(schema.whatsappAuthKeys).where(eq(schema.whatsappAuthKeys.sessionId, sessionId));
+      await db
+        .update(schema.botConnections)
+        .set({
+          encryptedCreds: null,
+          pairingCode: null,
+          pairingCodeExpiresAt: null,
+          qrCode: null,
+          qrExpiresAt: null,
+          status: 'disconnected',
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.botConnections.sessionId, sessionId));
+      return;
+    }
+    const db = readLocalDb();
+    const prefix = `${sessionId}::`;
+    for (const k of Object.keys(db.whatsappAuthKeys)) {
+      if (k.startsWith(prefix)) delete db.whatsappAuthKeys[k];
+    }
+    const conn = db.botConnections.find((c) => c.sessionId === sessionId);
+    if (conn) {
+      conn.encryptedCreds = null;
+      conn.pairingCode = null;
+      conn.pairingCodeExpiresAt = null;
+      conn.qrCode = null;
+      conn.qrExpiresAt = null;
+      conn.status = 'disconnected';
+      conn.updatedAt = new Date().toISOString();
+    }
+    writeLocalDb(db);
+  },
+
+  async getWaAuthKeys(sessionId: string, keyType: string, ids: string[]): Promise<Record<string, string>> {
+    if (ids.length === 0) return {};
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select({ keyId: schema.whatsappAuthKeys.keyId, encryptedValue: schema.whatsappAuthKeys.encryptedValue })
+        .from(schema.whatsappAuthKeys)
+        .where(
+          and(
+            eq(schema.whatsappAuthKeys.sessionId, sessionId),
+            eq(schema.whatsappAuthKeys.keyType, keyType),
+            dSql`${schema.whatsappAuthKeys.keyId} = ANY(${ids})`
+          )
+        );
+      const out: Record<string, string> = {};
+      for (const r of rows) out[r.keyId] = r.encryptedValue;
+      return out;
+    }
+    const db = readLocalDb();
+    const out: Record<string, string> = {};
+    for (const id of ids) {
+      const val = db.whatsappAuthKeys[`${sessionId}::${keyType}::${id}`];
+      if (val) out[id] = val;
+    }
+    return out;
+  },
+
+  async setWaAuthKeys(
+    sessionId: string,
+    entries: Array<{ keyType: string; keyId: string; encryptedValue: string | null }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      for (const e of entries) {
+        if (e.encryptedValue) {
+          await db
+            .insert(schema.whatsappAuthKeys)
+            .values({
+              sessionId,
+              keyType: e.keyType,
+              keyId: e.keyId,
+              encryptedValue: e.encryptedValue,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: [schema.whatsappAuthKeys.sessionId, schema.whatsappAuthKeys.keyType, schema.whatsappAuthKeys.keyId],
+              set: { encryptedValue: e.encryptedValue, updatedAt: new Date() },
+            });
+        } else {
+          await db
+            .delete(schema.whatsappAuthKeys)
+            .where(
+              and(
+                eq(schema.whatsappAuthKeys.sessionId, sessionId),
+                eq(schema.whatsappAuthKeys.keyType, e.keyType),
+                eq(schema.whatsappAuthKeys.keyId, e.keyId)
+              )
+            );
+        }
+      }
+      return;
+    }
+    const db = readLocalDb();
+    for (const e of entries) {
+      const key = `${sessionId}::${e.keyType}::${e.keyId}`;
+      if (e.encryptedValue) db.whatsappAuthKeys[key] = e.encryptedValue;
+      else delete db.whatsappAuthKeys[key];
+    }
+    writeLocalDb(db);
+  },
+
+  async listActiveBotSessions(): Promise<Array<{ userId: string; sessionId: string; connectionMethod: string | null; phoneNumber: string | null }>> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select({
+          userId: schema.botConnections.userId,
+          sessionId: schema.botConnections.sessionId,
+          connectionMethod: schema.botConnections.connectionMethod,
+          phoneNumber: schema.botConnections.phoneNumber,
+          encryptedCreds: schema.botConnections.encryptedCreds,
+          status: schema.botConnections.status,
+        })
+        .from(schema.botConnections);
+      return rows
+        .filter((r) => (r.status === 'connected' || r.status === 'reconnecting') && Boolean(r.encryptedCreds))
+        .map(({ userId, sessionId, connectionMethod, phoneNumber }) => ({
+          userId,
+          sessionId,
+          connectionMethod,
+          phoneNumber,
+        }));
+    }
+    return readLocalDb()
+      .botConnections.filter((c) => (c.status === 'connected' || c.status === 'reconnecting') && Boolean(c.encryptedCreds))
+      .map((c) => ({
+        userId: c.userId,
+        sessionId: c.sessionId,
+        connectionMethod: c.connectionMethod,
+        phoneNumber: c.phoneNumber,
+      }));
+  },
+
+  async markBotConnected(
+    sessionId: string,
+    linkedPhone: string | null,
+    accountInfo?: { accountName?: string | null; accountJid?: string | null }
+  ): Promise<void> {
+    const now = new Date();
+    const metaPatch =
+      accountInfo && (accountInfo.accountName || accountInfo.accountJid)
+        ? {
+            accountName: accountInfo.accountName ?? null,
+            accountJid: accountInfo.accountJid ?? null,
+          }
+        : undefined;
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [existing] = await db
+        .select({ firstConnectedAt: schema.botConnections.firstConnectedAt, metadata: schema.botConnections.metadata })
+        .from(schema.botConnections)
+        .where(eq(schema.botConnections.sessionId, sessionId))
+        .limit(1);
+
+      await db
+        .update(schema.botConnections)
+        .set({
+          status: 'connected',
+          phoneNumber: linkedPhone ? linkedPhone : undefined,
+          pairingCode: null,
+          pairingCodeExpiresAt: null,
+          qrCode: null,
+          qrExpiresAt: null,
+          lastError: null,
+          firstConnectedAt: existing?.firstConnectedAt ?? now,
+          lastConnectedAt: now,
+          lastActivityAt: now,
+          metadata: metaPatch ? { ...(existing?.metadata ?? {}), ...metaPatch } : undefined,
+          updatedAt: now,
+        })
+        .where(eq(schema.botConnections.sessionId, sessionId));
+      return;
+    }
+    const db = readLocalDb();
+    const conn = db.botConnections.find((c) => c.sessionId === sessionId);
+    if (conn) {
+      conn.status = 'connected';
+      if (linkedPhone) conn.phoneNumber = linkedPhone;
+      conn.pairingCode = null;
+      conn.pairingCodeExpiresAt = null;
+      conn.qrCode = null;
+      conn.qrExpiresAt = null;
+      conn.lastError = null;
+      if (!conn.firstConnectedAt) conn.firstConnectedAt = now.toISOString();
+      conn.lastConnectedAt = now.toISOString();
+      conn.lastActivityAt = now.toISOString();
+      if (metaPatch) conn.metadata = { ...(conn.metadata ?? {}), ...metaPatch };
+      conn.updatedAt = now.toISOString();
+      writeLocalDb(db);
+    }
+  },
+
+  async activateTrialIfPending(userId: string): Promise<void> {
+    const now = new Date();
+    const ends = new Date(now.getTime() + 48 * 3600 * 1000);
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [sub] = await getNeon()
+        .select()
+        .from(schema.subscriptions)
+        .where(eq(schema.subscriptions.userId, userId))
+        .limit(1);
+      if (sub && sub.status === 'pending_trial' && !sub.trialStartedAt) {
+        await getNeon()
+          .update(schema.subscriptions)
+          .set({ status: 'trialing', trialStartedAt: now, trialEndsAt: ends, updatedAt: now })
+          .where(eq(schema.subscriptions.userId, userId));
+      }
+      return;
+    }
+    const db = readLocalDb();
+    const sub = db.subscriptions.find((s) => s.userId === userId);
+    if (sub && sub.status === 'pending_trial' && !sub.trialStartedAt) {
+      sub.status = 'trialing';
+      sub.trialStartedAt = now.toISOString();
+      sub.trialEndsAt = ends.toISOString();
+      sub.updatedAt = now.toISOString();
+      writeLocalDb(db);
+    }
+  },
+
+  async touchBotActivity(sessionId: string): Promise<void> {
+    const now = new Date();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.botConnections)
+        .set({ lastActivityAt: now, updatedAt: now })
+        .where(eq(schema.botConnections.sessionId, sessionId));
+      return;
+    }
+    const db = readLocalDb();
+    const conn = db.botConnections.find((c) => c.sessionId === sessionId);
+    if (conn) {
+      conn.lastActivityAt = now.toISOString();
+      conn.updatedAt = now.toISOString();
+      writeLocalDb(db);
+    }
+  },
+
+  async saveBotMessageIfNew(input: {
+    userId: string;
+    sessionId: string;
+    remoteJid: string;
+    waMessageId: string;
+    direction: 'inbound' | 'outbound';
+    content: string;
+  }): Promise<boolean> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const res = await getNeon()
+        .insert(schema.botMessages)
+        .values(input)
+        .onConflictDoNothing()
+        .returning({ id: schema.botMessages.id });
+      return res.length > 0;
+    }
+    const db = readLocalDb();
+    if (
+      db.botMessages.some(
+        (m) => m.sessionId === input.sessionId && m.waMessageId === input.waMessageId && m.direction === input.direction
+      )
+    ) {
+      return false;
+    }
+    db.botMessages.push({
+      id: crypto.randomUUID(),
+      ...input,
+      createdAt: new Date().toISOString(),
+    });
+    writeLocalDb(db);
+    return true;
+  },
+
+  async getBotConversationHistory(
+    userId: string,
+    remoteJid: string,
+    limit: number,
+    excludeWaMessageId?: string
+  ): Promise<Array<{ role: 'user' | 'assistant'; content: string }>> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select({
+          direction: schema.botMessages.direction,
+          content: schema.botMessages.content,
+          waMessageId: schema.botMessages.waMessageId,
+        })
+        .from(schema.botMessages)
+        .where(and(eq(schema.botMessages.userId, userId), eq(schema.botMessages.remoteJid, remoteJid)))
+        .orderBy(desc(schema.botMessages.createdAt))
+        .limit(limit + 2);
+      return rows
+        .filter((r) => !excludeWaMessageId || r.waMessageId !== excludeWaMessageId)
+        .slice(0, limit)
+        .reverse()
+        .map((r) => ({
+          role: r.direction === 'inbound' ? 'user' : 'assistant',
+          content: r.content,
+        }));
+    }
+    const db = readLocalDb();
+    return db.botMessages
+      .filter(
+        (m) =>
+          m.userId === userId &&
+          m.remoteJid === remoteJid &&
+          (!excludeWaMessageId || m.waMessageId !== excludeWaMessageId)
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-limit)
+      .map((r) => ({
+        role: r.direction === 'inbound' ? 'user' : 'assistant',
+        content: r.content,
+      }));
+  },
+
+  async listKnowledgeDocs(userId: string): Promise<KnowledgeDocRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.botKnowledgeDocs)
+        .where(eq(schema.botKnowledgeDocs.userId, userId))
+        .orderBy(desc(schema.botKnowledgeDocs.createdAt));
+      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    }
+    return readLocalDb()
+      .botKnowledgeDocs.filter((d) => d.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  },
+
+  async addKnowledgeDoc(input: {
+    userId: string;
+    title: string;
+    fileName: string;
+    docType: string;
+    charCount: number;
+    contentText: string;
+  }): Promise<KnowledgeDocRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [created] = await getNeon()
+        .insert(schema.botKnowledgeDocs)
+        .values(input)
+        .returning();
+      return { ...created, createdAt: created.createdAt.toISOString() };
+    }
+    const db = readLocalDb();
+    const doc: KnowledgeDocRecord = {
+      id: crypto.randomUUID(),
+      ...input,
+      createdAt: new Date().toISOString(),
+    };
+    db.botKnowledgeDocs.push(doc);
+    writeLocalDb(db);
+    return doc;
+  },
+
+  async deleteKnowledgeDoc(docId: string, userId: string): Promise<boolean> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const deleted = await getNeon()
+        .delete(schema.botKnowledgeDocs)
+        .where(and(eq(schema.botKnowledgeDocs.id, docId), eq(schema.botKnowledgeDocs.userId, userId)))
+        .returning({ id: schema.botKnowledgeDocs.id });
+      return deleted.length > 0;
+    }
+    const db = readLocalDb();
+    const before = db.botKnowledgeDocs.length;
+    db.botKnowledgeDocs = db.botKnowledgeDocs.filter((d) => !(d.id === docId && d.userId === userId));
+    if (db.botKnowledgeDocs.length === before) return false;
+    writeLocalDb(db);
+    return true;
+  },
+
+  async syncEnvAiProviders(): Promise<number> {
+    const envSeeds = getEnvAiProviders();
+    if (envSeeds.length === 0) return 0;
+
+    let syncedCount = 0;
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const existing = await db.select().from(schema.aiProviders);
+      for (const seed of envSeeds) {
+        const match = existing.find((p) => p.name === seed.name);
+        const encKey = encryptSecret(seed.apiKey);
+        if (match) {
+          await db
+            .update(schema.aiProviders)
+            .set({
+              encryptedApiKey: encKey,
+              baseUrl: seed.baseUrl,
+              defaultModel: seed.defaultModel,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.aiProviders.id, match.id));
+          syncedCount += 1;
+        } else {
+          const models = await fetchProviderModels({
+            baseUrl: seed.baseUrl,
+            apiKey: seed.apiKey,
+            fallbackModel: seed.defaultModel,
+          });
+          await this.addAiProvider({
+            name: seed.name,
+            providerType: seed.providerType,
+            baseUrl: seed.baseUrl,
+            apiKey: seed.apiKey,
+            defaultModel: seed.defaultModel,
+            priority: seed.priority,
+            models,
+          });
+          syncedCount += 1;
+        }
+      }
+      return syncedCount;
+    }
+
+    const existingLocal = await this.listAiProviders();
+    for (const seed of envSeeds) {
+      const match = existingLocal.find((p) => p.name === seed.name);
+      if (match) {
+        const db = readLocalDb();
+        const target = db.aiProviders.find((p) => p.id === match.id);
+        if (target) {
+          target.encryptedApiKey = encryptSecret(seed.apiKey);
+          target.baseUrl = seed.baseUrl;
+          target.defaultModel = seed.defaultModel;
+          target.updatedAt = new Date().toISOString();
+          writeLocalDb(db);
+        }
+        syncedCount += 1;
+      } else {
+        const models = await fetchProviderModels({
+          baseUrl: seed.baseUrl,
+          apiKey: seed.apiKey,
+          fallbackModel: seed.defaultModel,
+        });
+        await this.addAiProvider({
+          name: seed.name,
+          providerType: seed.providerType,
+          baseUrl: seed.baseUrl,
+          apiKey: seed.apiKey,
+          defaultModel: seed.defaultModel,
+          priority: seed.priority,
+          models,
+        });
+        syncedCount += 1;
+      }
+    }
+    return syncedCount;
+  },
+
+  async listPublicPlans(): Promise<PlanRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.subscriptionPlans)
+        .where(eq(schema.subscriptionPlans.active, true))
+        .orderBy(schema.subscriptionPlans.priceKes);
+      return rows.map((p) => ({ ...p, createdAt: p.createdAt.toISOString() }));
+    }
+    return readLocalDb().subscriptionPlans.filter((p) => p.active).sort((a, b) => a.priceKes - b.priceKes);
+  },
+
+  async healthPing(): Promise<boolean> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().execute(dSql`SELECT 1`);
+      return true;
+    }
+    readLocalDb();
+    return true;
+  },
+};

@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.UltimateBot" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/ub_black</item>
+        <item name="android:statusBarColor">@color/ub_black</item>
+        <item name="android:navigationBarColor">@color/ub_black</item>
+        <item name="colorPrimary">@color/ub_neon</item>
+    </style>
+</resources>

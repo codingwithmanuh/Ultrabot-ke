@@ -1,0 +1,757 @@
+import { useEffect, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  ArrowRight,
+  Bot,
+  Check,
+  Code2,
+  CreditCard,
+  Download,
+  FileText,
+  Globe,
+  HelpCircle,
+  Home,
+  MessageCircle,
+  MessageSquare,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+} from 'lucide-react';
+import { apiFetch } from '../lib/api';
+import MarkdownRenderer from './MarkdownRenderer';
+import MobileBottomNav from './MobileBottomNav';
+import { PWAInstallButton } from './PWAInstallButton';
+import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
+import heroBotShowcase from '../assets/images/hero_bot_showcase_1795944176863.jpg';
+import aiTrainingCore from '../assets/images/ai_training_core_1795944176960.jpg';
+
+interface LandingProps {
+  isAuthenticated: boolean;
+  isAdmin: boolean;
+  onNavigate: (view: 'landing' | 'login' | 'register' | 'dashboard' | 'admin') => void;
+}
+
+interface PublicPlan {
+  id: string;
+  name: string;
+  description: string;
+  priceKes: number;
+  durationDays: number;
+  monthlyMessageLimit: number;
+}
+
+const DEFAULT_SHOWCASE_PLANS: PublicPlan[] = [
+  {
+    id: 'starter',
+    name: 'Starter Plan',
+    description: 'For solo sellers & side hustles',
+    priceKes: 999,
+    durationDays: 30,
+    monthlyMessageLimit: 2500,
+  },
+  {
+    id: 'pro',
+    name: 'Pro Automation',
+    description: 'For active shops & service teams',
+    priceKes: 2499,
+    durationDays: 30,
+    monthlyMessageLimit: 15000,
+  },
+  {
+    id: 'enterprise',
+    name: 'Enterprise Scale',
+    description: 'For high-volume customer desks',
+    priceKes: 5999,
+    durationDays: 30,
+    monthlyMessageLimit: 100000,
+  },
+];
+
+const PERSONA_PREVIEWS = [
+  {
+    id: 'smart_assistant',
+    name: 'Smart Assistant (Default)',
+    tagline: 'Natural, quick, and helpful for everyday customer questions and bookings.',
+    userSample: 'Hi, do you still have those black hoodies in stock and how fast is delivery?',
+    botSample:
+      'Yes, the **Black Midnight Hoodie (KES 2,900)** is in stock today.\n- Same-day Nairobi delivery (`KES 200`), overnight countrywide\n- Heavyweight cotton fleece, pre-shrunk\n\nSend your area or estate and I can share payment details right away.',
+  },
+  {
+    id: 'sales',
+    name: 'Sales & M-Pesa Closer',
+    tagline: 'Turns casual WhatsApp DMs into confirmed orders and M-Pesa payments.',
+    userSample: 'How much is the 3-piece skincare kit and do you deliver to Westlands?',
+    botSample:
+      '**3-Piece Daily Glow Kit — KES 2,850**\n- Same-day rider to Westlands: **KES 200**\n- Includes Cleanser, Vitamin C Serum & Barrier Cream\n\nWould you like me to reserve a set and send the M-Pesa prompt to this number?',
+  },
+  {
+    id: 'kenyan_shop',
+    name: 'Kenyan Shopkeeper (EN / SW)',
+    tagline: 'Warm local hospitality fluent in English and natural Swahili.',
+    userSample: 'Mambo! Sneakers za size 42 bado ziko stock?',
+    botSample:
+      'Karibu sana! **Ndiyo, size 42 ziko tayari** (`KES 3,400`).\n- Tunatuma Nairobi siku hiyo hiyo na mikoani overnight\n- Tuma location yako au namba ya M-Pesa tukamilishe order yako.',
+  },
+  {
+    id: 'witty_creator',
+    name: 'Fun & Witty Creator',
+    tagline: 'Upbeat, personable voice shaped by your brand and music taste.',
+    userSample: 'What makes this better than replying to every DM by hand?',
+    botSample:
+      'You get your evenings back while every DM gets a real answer in seconds.\n- Knows your menus, PDFs, and notes\n- Looks up live links with `!search` & `!dl`\n- Sounds like your team—never stiff or scripted.',
+  },
+  {
+    id: 'coder',
+    name: 'Code & Tech Mentor',
+    tagline: 'Trained on your docs & codebases with clean Markdown snippets.',
+    userSample: 'Show me a quick webhook signature check from our docs.',
+    botSample:
+      'Here is the Node verification helper from your uploaded docs:\n```ts\nimport crypto from "node:crypto";\nexport function verifySig(body: string, sig: string, secret: string) {\n  const expected = crypto.createHmac("sha256", secret).update(body).digest("hex");\n  return expected === sig;\n}\n```',
+  },
+];
+
+const WHATSAPP_SUPPORT_URL =
+  'https://wa.me/254746100508?text=Hello%20Ultimate%20Bot%20Support%2C%20I%20would%20like%20help%20getting%20started.';
+
+export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: LandingProps) {
+  const [plans, setPlans] = useState<PublicPlan[]>(DEFAULT_SHOWCASE_PLANS);
+  const [activePersonaId, setActivePersonaId] = useState<string>('smart_assistant');
+  const [mobileSection, setMobileSection] = useState<string>('home');
+
+  useEffect(() => {
+    apiFetch<{ plans: PublicPlan[] }>('/api/plans')
+      .then((res) => {
+        if (Array.isArray(res.plans) && res.plans.length > 0) {
+          setPlans(res.plans);
+        }
+      })
+      .catch(() => {
+        // Keep clean fallback cards
+      });
+  }, []);
+
+  const activePersona =
+    PERSONA_PREVIEWS.find((p) => p.id === activePersonaId) ?? PERSONA_PREVIEWS[0];
+
+  function handleMobileNavSelect(key: string) {
+    setMobileSection(key);
+    if (key === 'start') {
+      onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register');
+      return;
+    }
+    const targetId = key === 'home' ? 'hero-top' : key;
+    document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  return (
+    <div id="hero-top" className="relative min-h-screen overflow-x-clip bg-[#000000] pb-20 text-zinc-100 lg:pb-0">
+      {/* 3D Bot Hero Backdrop (Inspired by Our Ultimate Bot Logo) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[760px] overflow-hidden"
+      >
+        <img
+          src={bot3dBackdrop}
+          alt=""
+          className="h-full w-full object-cover object-center opacity-35 mix-blend-screen sm:opacity-40"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-black/45 to-[#000000]" />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#000000] via-transparent to-[#000000]/80" />
+      </div>
+
+      {/* Ambient Neon Glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-56 left-1/2 h-[540px] w-[860px] -translate-x-1/2 rounded-full bg-[#00FF88]/12 blur-[150px]"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute top-[540px] -right-48 h-[400px] w-[480px] rounded-full bg-[#00A3FF]/10 blur-[140px]"
+      />
+
+      {/* Sticky Glass Three-Zone Top Bar */}
+      <header className="glass-panel pt-safe sticky top-0 z-30 border-x-0 border-t-0">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5 sm:px-6 sm:py-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('landing')}
+            className="flex shrink-0 items-center gap-3 text-left whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#00FF88]"
+          >
+            <img
+              src="/icon.svg"
+              alt="Ultimate Bot"
+              className="h-9 w-9 rounded-xl shadow-[0_0_20px_rgba(0,255,136,0.28)]"
+            />
+            <div>
+              <span className="block font-display text-base font-semibold tracking-tight text-white">
+                Ultimate Bot
+              </span>
+              <span className="hidden text-[11px] text-[#00FF88] sm:block">
+                WhatsApp Business Automation
+              </span>
+            </div>
+          </button>
+
+          <nav className="hidden items-center gap-6 text-xs font-medium text-zinc-300 md:flex">
+            <a href="#how-to-start" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
+              How It Works
+            </a>
+            <a href="#skills" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
+              Features
+            </a>
+            <a href="#training" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
+              Docs &amp; Training
+            </a>
+            <a href="#personas" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
+              Styles
+            </a>
+            <a href="#plans" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
+              Pricing
+            </a>
+          </nav>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            <PWAInstallButton compact />
+
+            <a
+              href={WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88] sm:inline-flex"
+            >
+              <MessageCircle className="h-3.5 w-3.5 text-[#00FF88]" />
+              <span>0746 100 508</span>
+            </a>
+
+            {isAuthenticated ? (
+              <button
+                type="button"
+                onClick={() => onNavigate(isAdmin ? 'admin' : 'dashboard')}
+                className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+              >
+                Open Studio
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('login')}
+                  className="hidden shrink-0 whitespace-nowrap rounded-lg border border-white/15 bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00FF88]/50 sm:inline-flex"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('register')}
+                  className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                >
+                  Get Started
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="relative z-10 mx-auto max-w-6xl px-5 sm:px-6">
+        {/* Neon Intro Hero */}
+        <section className="grid gap-10 border-b border-white/10 py-14 sm:py-16 lg:grid-cols-12 lg:items-stretch">
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+            className="flex flex-col justify-between space-y-6 lg:col-span-7"
+          >
+            <div className="space-y-5">
+              <p className="text-xs font-semibold tracking-wide text-[#00FF88]">
+                48-Hour Free Trial · Phone-Only Signup · Built-In WhatsApp Pairing
+              </p>
+              <h1 className="max-w-2xl text-balance font-display text-4xl font-semibold tracking-tight text-white sm:text-5xl">
+                WhatsApp Replies That Sound Like You
+              </h1>
+              <p className="max-w-xl text-base leading-relaxed text-zinc-300">
+                Link your WhatsApp number directly with an 8-character pairing code—no second phone needed. Upload your
+                catalogs, PDFs, or code, match the conversation rhythm to your music and brand style, and let your
+                assistant handle DMs around the clock.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3.5 pt-2">
+              <button
+                type="button"
+                onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
+                className="neon-glow-btn inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-[#00FF88] px-6 py-3.5 text-sm font-semibold text-black transition-opacity hover:opacity-90"
+              >
+                {isAuthenticated ? 'Go to My Bot' : 'Create Free Account'}
+                <ArrowRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('login')}
+                className="glass-card whitespace-nowrap rounded-xl px-5 py-3.5 text-sm font-medium text-zinc-200 transition-colors hover:border-[#00FF88]/50"
+              >
+                Sign In With Phone
+              </button>
+              <PWAInstallButton />
+            </div>
+          </motion.div>
+
+          {/* Right Showcase Card with Hero Artwork + Quick Start Checklist */}
+          <motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.4, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
+            className="neon-glow-card flex flex-col justify-between overflow-hidden rounded-2xl lg:col-span-5"
+          >
+            <div className="relative h-44 w-full overflow-hidden border-b border-white/10">
+              <img
+                src={heroBotShowcase}
+                alt="Ultimate Bot WhatsApp Automation Visual"
+                className="h-full w-full object-cover object-center opacity-85"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-black via-black/45 to-transparent" />
+              <div className="absolute inset-x-5 bottom-3.5 flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] font-semibold text-[#00FF88]">Quick Start Checklist</p>
+                  <p className="font-display text-lg font-semibold text-white">Go Live in 4 Steps</p>
+                </div>
+                <img
+                  src="/icon.svg"
+                  alt="Ultimate Bot Emblem"
+                  className="h-10 w-10 rounded-xl shadow-[0_0_24px_rgba(0,255,136,0.35)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-1 flex-col justify-between p-6">
+              <ol className="space-y-3.5 text-sm text-zinc-300">
+                <li className="flex items-start gap-3">
+                  <span className="font-mono text-xs font-semibold text-[#00FF88]">01</span>
+                  <span>Sign up using only your mobile number and a password—no email needed.</span>
+                </li>
+                <li className="flex items-start gap-3">
+                  <span className="font-mono text-xs font-semibold text-[#00FF88]">02</span>
+                  <span>Tap Get Pairing Code (or scan QR) inside WhatsApp → Linked Devices.</span>
+                </li>
+                <li className="flex items-start gap-3">
+                  <span className="font-mono text-xs font-semibold text-[#00FF88]">03</span>
+                  <span>Upload PDFs, source code, or notes and choose your bot&apos;s personality &amp; model.</span>
+                </li>
+                <li className="flex items-start gap-3">
+                  <span className="font-mono text-xs font-semibold text-[#00FF88]">04</span>
+                  <span>Enjoy 48 hours free, then top up seamlessly anytime using M-Pesa STK push.</span>
+                </li>
+              </ol>
+
+              <div className="mt-5 border-t border-white/10 pt-3.5 text-xs text-zinc-400">
+                Phone pairing · QR fallback · PDF &amp; Code knowledge · Installable app
+              </div>
+            </div>
+          </motion.div>
+        </section>
+
+        {/* How to Start */}
+        <section id="how-to-start" className="grid gap-6 border-b border-white/10 py-14 md:grid-cols-3">
+          <div className="glass-card rounded-2xl p-6">
+            <Smartphone className="h-5 w-5 text-[#00FF88]" />
+            <h2 className="mt-4 text-base font-semibold text-white">1. Link With One Phone Code</h2>
+            <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+              No second phone needed. Copy your 8-character pairing code into WhatsApp Linked Devices, or switch to QR
+              scan in a single tap.
+            </p>
+          </div>
+          <div className="glass-card rounded-2xl p-6">
+            <Sparkles className="h-5 w-5 text-[#00FF88]" />
+            <h2 className="mt-4 text-base font-semibold text-white">2. Train &amp; Shape Personality</h2>
+            <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+              Upload your price lists, PDFs, Markdown docs, or code files, pick a witty or executive persona, and test
+              live in the sandbox.
+            </p>
+          </div>
+          <div className="glass-card rounded-2xl p-6">
+            <MessageSquare className="h-5 w-5 text-[#00FF88]" />
+            <h2 className="mt-4 text-base font-semibold text-white">3. Instant M-Pesa Renewals</h2>
+            <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+              Your 48-hour trial begins the moment WhatsApp connects. Upgrade in seconds with an M-Pesa STK prompt
+              straight to your phone.
+            </p>
+          </div>
+        </section>
+
+        {/* Bot Capabilities */}
+        <section id="skills" className="border-b border-white/10 py-14">
+          <div className="max-w-2xl">
+            <p className="text-xs font-semibold text-[#00FF88]">Everyday Capabilities</p>
+            <h2 className="mt-1 font-display text-2xl font-semibold text-white">
+              Search, Summarize Links, Explain Docs &amp; Take Orders on WhatsApp
+            </h2>
+            <p className="mt-2 text-sm text-zinc-400">
+              Turn any capability on or off whenever you want—replies stay crisp, readable, and easy to follow on mobile.
+            </p>
+          </div>
+
+          <div className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="glass-card rounded-2xl p-5">
+              <Globe className="h-5 w-5 text-[#00FF88]" />
+              <h3 className="mt-3 text-sm font-semibold text-white">Live Web Search</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                Type <span className="font-mono text-[#00FF88]">!search</span> or ask for current prices, news, or
+                exchange rates to get fast answers with links.
+              </p>
+            </div>
+            <div className="glass-card rounded-2xl p-5">
+              <Download className="h-5 w-5 text-[#00FF88]" />
+              <h3 className="mt-3 text-sm font-semibold text-white">Link &amp; Media Helper</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                Send <span className="font-mono text-[#00FF88]">!dl &lt;url&gt;</span> or paste any public link to
+                summarize pages and pull direct file links.
+              </p>
+            </div>
+            <div className="glass-card rounded-2xl p-5">
+              <Bot className="h-5 w-5 text-[#00FF88]" />
+              <h3 className="mt-3 text-sm font-semibold text-white">Natural Reply Styles</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                Switch between Sales Closer, Kenyan Shopkeeper, Code Mentor, or match the tone to your music taste.
+              </p>
+            </div>
+            <div className="glass-card rounded-2xl p-5">
+              <ShieldCheck className="h-5 w-5 text-[#00FF88]" />
+              <h3 className="mt-3 text-sm font-semibold text-white">Full Control</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                Set reply length, group chat rules, custom greetings, signatures, and pause replies anytime in one tap.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Train With PDFs, Code & Markdown Showcase */}
+        <section id="training" className="border-b border-white/10 py-14">
+          <div className="grid gap-8 lg:grid-cols-12 lg:items-center">
+            <div className="neon-glow-card overflow-hidden rounded-2xl lg:col-span-5">
+              <div className="relative h-64 w-full sm:h-72">
+                <img
+                  src={aiTrainingCore}
+                  alt="AI Knowledge Training with PDFs and Code"
+                  className="h-full w-full object-cover object-center"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-transparent" />
+                <div className="absolute inset-x-5 bottom-4 flex items-center justify-between">
+                  <span className="font-mono text-xs font-semibold text-[#00FF88]">
+                    PDF · CODE · MARKDOWN · NOTES
+                  </span>
+                  <img src="/icon.svg" alt="" className="h-7 w-7 rounded-lg" />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-5 lg:col-span-7">
+              <p className="text-xs font-semibold text-[#00FF88]">Custom Knowledge Training</p>
+              <h2 className="font-display text-2xl font-semibold text-white sm:text-3xl">
+                Teach Your Bot With PDFs, Source Code &amp; Docs
+              </h2>
+              <p className="text-sm leading-relaxed text-zinc-400">
+                Drop in product catalogs, FAQ manuals, TypeScript/Python source files, or Markdown guides—your bot
+                automatically searches relevant sections and replies accurately inside WhatsApp and the live Sandbox.
+              </p>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="glass-card rounded-xl p-4">
+                  <FileText className="h-4 w-4 text-[#00FF88]" />
+                  <p className="mt-2 text-xs font-semibold text-white">PDF Menus &amp; Manuals</p>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    Upload PDF brochures, rate cards, or policy docs and your bot quotes exact details automatically.
+                  </p>
+                </div>
+                <div className="glass-card rounded-xl p-4">
+                  <Code2 className="h-4 w-4 text-[#00A3FF]" />
+                  <p className="mt-2 text-xs font-semibold text-white">Code, JSON &amp; Markdown</p>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    Train on <span className="font-mono text-zinc-200">.ts, .py, .json, .sql, .md</span> files so it
+                    answers dev questions with formatted code blocks.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Interactive Persona & Markdown Preview */}
+        <section id="personas" className="border-b border-white/10 py-14">
+          <div className="grid gap-8 lg:grid-cols-12 lg:items-center">
+            <div className="space-y-4 lg:col-span-5">
+              <p className="text-xs font-semibold text-[#00FF88]">Reply Styles</p>
+              <h2 className="font-display text-2xl font-semibold text-white">
+                Pick a Voice Customers Trust
+              </h2>
+              <p className="text-sm text-zinc-400">
+                Preview sample chats below, or customize your tone, music rhythm, and instructions from your dashboard.
+              </p>
+
+              <div className="space-y-2.5 pt-2">
+                {PERSONA_PREVIEWS.map((p) => {
+                  const selected = p.id === activePersona.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setActivePersonaId(p.id)}
+                      className={`w-full rounded-xl p-3.5 text-left transition-all ${
+                        selected
+                          ? 'neon-glow-card'
+                          : 'glass-card hover:border-[#00FF88]/40'
+                      }`}
+                    >
+                      <p className={`text-sm font-semibold ${selected ? 'text-[#00FF88]' : 'text-white'}`}>
+                        {p.name}
+                      </p>
+                      <p className="mt-0.5 text-xs text-zinc-400">{p.tagline}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="neon-glow-card rounded-2xl p-6 lg:col-span-7">
+              <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
+                <div className="flex items-center gap-2.5">
+                  <img src="/icon.svg" alt="Bot Preview" className="h-8 w-8 rounded-lg" />
+                  <div>
+                    <p className="text-sm font-semibold text-white">{activePersona.name}</p>
+                    <p className="text-[11px] text-[#00FF88]">Live Chat &amp; Markdown Preview</p>
+                  </div>
+                </div>
+                <span className="font-mono text-[11px] text-zinc-400">Auto-Reply On</span>
+              </div>
+
+              <div className="mt-5 space-y-4 text-xs sm:text-sm">
+                <div className="flex justify-end">
+                  <div className="max-w-md rounded-2xl rounded-tr-sm border border-white/10 bg-white/[0.06] px-4 py-3 text-zinc-100">
+                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                      Customer
+                    </p>
+                    <p>{activePersona.userSample}</p>
+                  </div>
+                </div>
+                <div className="flex justify-start">
+                  <div className="max-w-lg rounded-2xl rounded-tl-sm border border-[#00FF88]/30 bg-[#00FF88]/10 px-4 py-3 text-zinc-100">
+                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-[#00FF88]">
+                      Ultimate Bot
+                    </p>
+                    <MarkdownRenderer content={activePersona.botSample} className="text-xs sm:text-[13px]" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+                <span className="text-xs text-zinc-400">
+                  Customers can also send <span className="font-mono text-zinc-200">!help</span> anytime.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00FF88] hover:underline"
+                >
+                  Customize this persona <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Dynamic Pricing */}
+        <section id="plans" className="border-b border-white/10 py-14">
+          <h2 className="font-display text-2xl font-semibold text-white">Flexible Monthly Plans</h2>
+          <p className="mt-2 text-sm text-zinc-400">
+            Start with a free 48-hour trial. Your trial clock only starts once your WhatsApp connects.
+          </p>
+          <div className="mt-8 grid gap-6 md:grid-cols-3">
+            {plans.map((plan, idx) => (
+              <div
+                key={plan.id}
+                className={`flex flex-col justify-between rounded-2xl p-6 ${
+                  idx === 1 ? 'neon-glow-card' : 'glass-card'
+                }`}
+              >
+                <div>
+                  <p className="text-xs text-zinc-400">{plan.description}</p>
+                  <h3 className="mt-1 font-display text-lg font-semibold text-white">{plan.name}</h3>
+                  <p className="mt-4 font-mono text-2xl font-semibold tabular-nums text-[#00FF88]">
+                    KES {plan.priceKes.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-zinc-400">/ {plan.durationDays} days</span>
+                  </p>
+                  <ul className="mt-4 space-y-2 border-t border-white/10 pt-4 text-xs text-zinc-300">
+                    <li className="flex items-center gap-2">
+                      <Check className="h-3.5 w-3.5 text-[#00FF88]" />{' '}
+                      {plan.monthlyMessageLimit.toLocaleString()} AI replies / month
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="h-3.5 w-3.5 text-[#00FF88]" /> PDF, Code &amp; Markdown bot training
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="h-3.5 w-3.5 text-[#00FF88]" /> Live !search, !dl &amp; M-Pesa STK checkout
+                    </li>
+                  </ul>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
+                  className={`mt-6 w-full rounded-xl py-2.5 text-xs font-semibold transition-all ${
+                    idx === 1
+                      ? 'neon-glow-btn bg-[#00FF88] text-black hover:opacity-90'
+                      : 'border border-[#00FF88]/40 bg-black/50 text-[#00FF88] hover:bg-[#00FF88] hover:text-black'
+                  }`}
+                >
+                  {isAuthenticated ? 'Choose Plan in Billing' : 'Start 48-Hour Trial'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* User Help Guide */}
+        <section id="help" className="py-14">
+          <div className="glass-card rounded-2xl p-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#00FF88]">
+                <HelpCircle className="h-4 w-4" /> Step-by-Step User Guide
+              </div>
+              <a
+                href={WHATSAPP_SUPPORT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00FF88] hover:underline"
+              >
+                <MessageCircle className="h-3.5 w-3.5" /> Chat With Support (+254 746 100 508)
+              </a>
+            </div>
+            <div className="mt-5 grid gap-6 text-xs leading-relaxed text-zinc-400 md:grid-cols-3">
+              <div>
+                <p className="font-semibold text-white">How do I create an account?</p>
+                <p className="mt-1.5">
+                  Tap <strong className="text-zinc-200">Get Started</strong>, enter your mobile number (e.g.{' '}
+                  <span className="font-mono text-zinc-200">0712345678</span> or{' '}
+                  <span className="font-mono text-zinc-200">254712345678</span>), choose a password, and open your bot
+                  dashboard right away.
+                </p>
+              </div>
+              <div>
+                <p className="font-semibold text-white">How do I connect WhatsApp?</p>
+                <p className="mt-1.5">
+                  In the <strong className="text-zinc-200">WhatsApp</strong> tab, enter your WhatsApp number to
+                  receive an 8-character pairing code, then open WhatsApp → Linked Devices → Link with phone number
+                  instead.
+                </p>
+              </div>
+              <div>
+                <p className="font-semibold text-white">How do I train my bot?</p>
+                <p className="mt-1.5">
+                  Open <strong className="text-zinc-200">Train AI</strong> to upload PDFs, code files, or text notes,
+                  then fine-tune tone, language, and <span className="font-mono text-zinc-200">!search</span> /{' '}
+                  <span className="font-mono text-zinc-200">!dl</span> in <strong className="text-zinc-200">Personality</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      {/* Rich User-Wise Footer */}
+      <footer className="glass-panel relative z-10 border-x-0 border-b-0">
+        <div className="mx-auto grid max-w-6xl gap-8 px-6 py-12 md:grid-cols-12">
+          <div className="space-y-3 md:col-span-5">
+            <div className="flex items-center gap-2.5">
+              <img src="/icon.svg" alt="Ultimate Bot" className="h-8 w-8 rounded-lg" />
+              <span className="font-display text-base font-semibold text-white">Ultimate Bot</span>
+            </div>
+            <p className="max-w-sm text-xs leading-relaxed text-zinc-400">
+              Smart WhatsApp automation built for businesses, creators, and teams. Instant phone pairing, PDF &amp; code
+              knowledge training, expressive AI personas, and effortless M-Pesa billing.
+            </p>
+            <a
+              href={WHATSAPP_SUPPORT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 rounded-xl border border-[#00FF88]/30 bg-[#00FF88]/10 px-4 py-2 text-xs font-semibold text-[#00FF88] transition-colors hover:bg-[#00FF88] hover:text-black"
+            >
+              <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Help: +254 746 100 508
+            </a>
+          </div>
+
+          <div className="space-y-2.5 text-xs md:col-span-3">
+            <p className="font-semibold text-white">Explore</p>
+            <ul className="space-y-2 text-zinc-400">
+              <li>
+                <a href="#how-to-start" className="hover:text-[#00FF88]">
+                  How to Start
+                </a>
+              </li>
+              <li>
+                <a href="#skills" className="hover:text-[#00FF88]">
+                  Bot Skills (!search &amp; !dl)
+                </a>
+              </li>
+              <li>
+                <a href="#training" className="hover:text-[#00FF88]">
+                  Train With PDFs &amp; Code
+                </a>
+              </li>
+              <li>
+                <a href="#plans" className="hover:text-[#00FF88]">
+                  M-Pesa Pricing
+                </a>
+              </li>
+            </ul>
+          </div>
+
+          <div className="space-y-2.5 text-xs md:col-span-4">
+            <p className="font-semibold text-white">Quick Account Actions</p>
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
+                className="rounded-lg bg-[#00FF88] px-3.5 py-2 text-xs font-semibold text-black hover:opacity-90"
+              >
+                {isAuthenticated ? 'Open My Workspace' : 'Create Free Account'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('login')}
+                className="rounded-lg border border-white/15 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-[#00FF88]/50"
+              >
+                Sign In
+              </button>
+              <PWAInstallButton compact />
+            </div>
+            <p className="pt-2 text-[11px] text-zinc-500">
+              Need instant onboarding help? Tap the floating Helper AI button at the bottom right anytime.
+            </p>
+          </div>
+        </div>
+
+        <div className="border-t border-white/10">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4 text-[11px] text-zinc-500">
+            <span>© {new Date().getFullYear()} Ultimate Bot · All rights reserved</span>
+            <span>48-Hour Free Trial · Phone Pairing &amp; QR · Installable Mobile App</span>
+          </div>
+        </div>
+      </footer>
+
+      {/* Telegram-Style Mobile Bottom Navigation */}
+      <MobileBottomNav
+        activeKey={mobileSection}
+        onSelect={handleMobileNavSelect}
+        items={[
+          { key: 'home', label: 'Home', icon: <Home className="h-4 w-4" /> },
+          { key: 'skills', label: 'Skills', icon: <Globe className="h-4 w-4" /> },
+          { key: 'personas', label: 'Personas', icon: <Sparkles className="h-4 w-4" /> },
+          { key: 'plans', label: 'Plans', icon: <CreditCard className="h-4 w-4" /> },
+          {
+            key: 'start',
+            label: isAuthenticated ? 'My Bot' : 'Start',
+            icon: <Bot className="h-4 w-4" />,
+          },
+        ]}
+      />
+    </div>
+  );
+}
