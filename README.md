@@ -18,15 +18,15 @@ DATABASE_URL=postgresql://...
 
 ---
 
-## 2. Deployment
+## 2. Deployment & Simultaneous Worker Sync
 
-### Web App & API (Vercel)
+### Web App & API (Vercel) — Default App URL: `https://ultimatebot.vercel.app`
 1. Push repository to GitHub and import into Vercel (`Build Command: npm run build`, `Output Directory: dist`).
 2. Add `DATABASE_URL` (or link Neon Integration).
 3. Deploy.
 
 ### Persistent WhatsApp Worker (`/worker`)
-Deploy `/worker` on Railway, Render, Fly.io, or a VPS with the same `DATABASE_URL`:
+Deploy `/worker` on Railway, Render, Fly.io, or a VPS pointing to the **same `DATABASE_URL`**:
 ```bash
 cd worker
 npm install
@@ -34,10 +34,14 @@ npm run build
 npm start
 ```
 
+Both the web app and `/worker` operate **simultaneously** through PostgreSQL:
+- On Railway/Render/Fly/Koyeb, `/worker` automatically registers its HTTPS URL and sends live heartbeats (`worker_heartbeat`), preventing socket conflicts when running alongside a Node server or Vercel.
+- Incoming and outgoing WhatsApp messages persist directly to `bot_messages` and stream into the **WhatsApp Link** and **Messages** views automatically.
+
 ---
 
 ## 3. Android WebView & Desktop WebView Apps
 
 - **Mobile PWA**: Install directly from Chrome/Safari (`manifest.webmanifest` + service worker + Telegram-style bottom navigation bar).
-- **Android WebView App**: Kotlin/Gradle Android project in [`apps/android-webview/`](apps/android-webview/README.md).
-- **Desktop WebView App**: Electron wrapper for Windows (`.exe`), macOS (`.dmg`), and Linux (`.AppImage`) in [`apps/desktop-webview/`](apps/desktop-webview/README.md).
+- **Android WebView App**: Kotlin/Gradle Android project in [`apps/android-webview/`](apps/android-webview/README.md) (defaults to `https://ultimatebot.vercel.app`, override with `-PULTIMATE_BOT_URL=...`).
+- **Desktop WebView App**: Electron wrapper for Windows (`.exe`), macOS (`.dmg`), and Linux (`.AppImage`) in [`apps/desktop-webview/`](apps/desktop-webview/README.md) (defaults to `https://ultimatebot.vercel.app`, override with `ULTIMATE_BOT_URL=...`).

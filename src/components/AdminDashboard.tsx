@@ -99,11 +99,26 @@ interface AdminOverviewData {
   };
   workerUrl: string;
   engineStatus?: {
-    mode: 'built-in' | 'external' | 'serverless';
+    mode: 'built-in' | 'external' | 'worker_queue' | 'serverless';
     ready: boolean;
     remoteUrl?: string;
     activeSockets?: number;
+    lastHeartbeatAt?: string | null;
   };
+  workerHeartbeat?: {
+    alive: boolean;
+    activeSessions: number;
+    lastSeenAt: string | null;
+  };
+  recentMessages?: Array<{
+    id: string;
+    userId: string;
+    remoteJid: string;
+    direction: string;
+    content: string;
+    ownerLabel: string;
+    createdAt: string;
+  }>;
   geminiConfigured?: boolean;
   aiUsageSummary?: {
     totalTokens: number;
@@ -970,7 +985,17 @@ export default function AdminDashboard({
                   <div className="flex justify-between">
                     <span>WhatsApp Engine</span>
                     <span className="font-mono text-[#00FF88]">
-                      {data.engineStatus?.mode?.toUpperCase() || 'BUILT-IN'}
+                      {(data.engineStatus?.mode || 'built-in').replace('_', ' ').toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Worker Heartbeat</span>
+                    <span
+                      className={`font-mono ${data.workerHeartbeat?.alive ? 'text-[#00FF88]' : 'text-zinc-400'}`}
+                    >
+                      {data.workerHeartbeat?.alive
+                        ? `ALIVE (${data.workerHeartbeat.activeSessions} active)`
+                        : 'STANDBY'}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -1023,33 +1048,82 @@ export default function AdminDashboard({
               </div>
             </section>
 
-            <section className="glass-card rounded-2xl p-6">
-              <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
-                  <Activity className="h-4 w-4 text-[#00FF88]" /> Recent Platform Activity
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setTab('engine')}
-                  className="text-xs text-[#00FF88] hover:underline"
-                >
-                  View all logs
-                </button>
-              </div>
-              <div className="mt-3 space-y-2 text-xs">
-                {data.logs.slice(0, 8).map((l) => (
-                  <div
-                    key={l.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/5 bg-black/40 px-3 py-2"
+            <div className="grid gap-6 lg:grid-cols-2">
+              <section className="glass-card rounded-2xl p-6">
+                <div className="flex items-center justify-between border-b border-white/10 pb-3">
+                  <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+                    <Activity className="h-4 w-4 text-[#00FF88]" /> Recent Platform Activity
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setTab('engine')}
+                    className="text-xs text-[#00FF88] hover:underline"
                   >
-                    <span className="font-mono text-zinc-200">{l.action}</span>
-                    <span className="font-mono text-zinc-500">
-                      {new Date(l.createdAt).toLocaleString()}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </section>
+                    View all logs
+                  </button>
+                </div>
+                <div className="mt-3 space-y-2 text-xs">
+                  {data.logs.slice(0, 8).map((l) => (
+                    <div
+                      key={l.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/5 bg-black/40 px-3 py-2"
+                    >
+                      <span className="font-mono text-zinc-200">{l.action}</span>
+                      <span className="font-mono text-zinc-500">
+                        {new Date(l.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section className="glass-card rounded-2xl p-6">
+                <div className="flex items-center justify-between border-b border-white/10 pb-3">
+                  <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+                    <Send className="h-4 w-4 text-[#00A3FF]" /> Recent WhatsApp Messages
+                  </h2>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {(data.recentMessages ?? []).length} synced
+                  </span>
+                </div>
+                <div className="mt-3 max-h-[300px] space-y-2 overflow-y-auto pr-1 text-xs">
+                  {(data.recentMessages ?? []).length === 0 ? (
+                    <p className="py-6 text-center text-zinc-500">
+                      No WhatsApp messages recorded yet. Connected bots will log inbound &amp; outbound chats here.
+                    </p>
+                  ) : (
+                    (data.recentMessages ?? []).slice(0, 20).map((m) => (
+                      <div
+                        key={m.id}
+                        className="rounded-xl border border-white/5 bg-black/40 px-3 py-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-white">
+                            {m.ownerLabel} ·{' '}
+                            <span className="text-zinc-400">
+                              {m.remoteJid.replace(/@.+$/, '')}
+                            </span>
+                          </span>
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] uppercase ${
+                              m.direction === 'inbound'
+                                ? 'bg-[#00A3FF]/15 text-[#00A3FF]'
+                                : 'bg-[#00FF88]/15 text-[#00FF88]'
+                            }`}
+                          >
+                            {m.direction}
+                          </span>
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-zinc-300">{m.content}</p>
+                        <p className="mt-1 font-mono text-[10px] text-zinc-500">
+                          {new Date(m.createdAt).toLocaleString()}
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
           </div>
         )}
 
@@ -1959,21 +2033,39 @@ export default function AdminDashboard({
                 </p>
               </div>
 
-              <div className="rounded-xl border border-white/10 bg-black/50 p-3.5 text-xs">
+              <div className="space-y-1.5 rounded-xl border border-white/10 bg-black/50 p-3.5 text-xs">
                 <div className="flex justify-between">
                   <span className="text-zinc-400">Active Mode</span>
                   <span className="font-mono font-semibold text-[#00FF88]">
-                    {data.engineStatus?.mode?.toUpperCase() || 'BUILT-IN'}
+                    {(data.engineStatus?.mode || 'built-in').replace('_', ' ').toUpperCase()}
                   </span>
                 </div>
-                <div className="mt-1.5 flex justify-between">
+                <div className="flex justify-between">
                   <span className="text-zinc-400">Ready For Linking</span>
                   <span className="font-mono text-white">
                     {data.engineStatus?.ready
-                      ? `YES (${data.engineStatus.activeSockets} active)`
+                      ? `YES (${data.engineStatus.activeSockets ?? 0} active)`
                       : 'WORKER URL REQUIRED'}
                   </span>
                 </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Worker Heartbeat</span>
+                  <span
+                    className={`font-mono ${data.workerHeartbeat?.alive ? 'text-[#00FF88]' : 'text-zinc-400'}`}
+                  >
+                    {data.workerHeartbeat?.alive
+                      ? `ALIVE (${data.workerHeartbeat.activeSessions} sockets)`
+                      : 'OFFLINE / STANDBY'}
+                  </span>
+                </div>
+                {data.workerHeartbeat?.lastSeenAt && (
+                  <div className="flex justify-between">
+                    <span className="text-zinc-400">Last Heartbeat</span>
+                    <span className="font-mono text-zinc-300">
+                      {new Date(data.workerHeartbeat.lastSeenAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <form onSubmit={saveWorkerConfig} className="space-y-3">

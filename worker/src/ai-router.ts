@@ -149,7 +149,14 @@ function selectRelevantKnowledge(
 
 export async function generateClientAiReply(
   pool: Pool,
-  params: { userId: string; sessionId: string; remoteJid: string; messageId: string; text: string }
+  params: {
+    userId: string;
+    sessionId: string;
+    remoteJid: string;
+    messageId: string;
+    text: string;
+    skipInboundInsert?: boolean;
+  }
 ): Promise<string | null> {
   const isGroup = params.remoteJid.endsWith('@g.us');
 
@@ -167,6 +174,7 @@ export async function generateClientAiReply(
     tone: string;
     language: string | null;
     response_length: string | null;
+    welcome_message: string | null;
     signature: string | null;
     command_prefix: string | null;
     enable_web_search: boolean | null;
@@ -196,14 +204,16 @@ export async function generateClientAiReply(
     (sub?.status === 'active' && sub.current_period_end && sub.current_period_end.getTime() > now);
   if (!allowed) return null;
 
-  const dedup = await pool.query(
-    `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
-     VALUES ($1, $2, $3, $4, 'inbound', $5)
-     ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING
-     RETURNING id`,
-    [params.userId, params.sessionId, params.remoteJid, params.messageId, params.text]
-  );
-  if (dedup.rowCount === 0) return null;
+  if (!params.skipInboundInsert) {
+    const dedup = await pool.query(
+      `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+       VALUES ($1, $2, $3, $4, 'inbound', $5)
+       ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING
+       RETURNING id`,
+      [params.userId, params.sessionId, params.remoteJid, params.messageId, params.text]
+    );
+    if (dedup.rowCount === 0) return null;
+  }
 
   const prefix = cfg.command_prefix || '!';
   const raw = params.text.trim();
@@ -312,6 +322,9 @@ export async function generateClientAiReply(
     `Persona Style: ${cfg.persona_preset || 'smart_assistant'} (${cfg.tone} tone)`,
     `Language Preference: ${cfg.language || 'Auto-detect'}`,
     lengthGuide,
+    history.length === 0 && cfg.welcome_message?.trim()
+      ? `First-Contact Welcome Greeting (incorporate warmly at the start if greeting a new contact): "${cfg.welcome_message.trim()}"`
+      : '',
     `Instructions:\n${cfg.system_prompt}`,
     knowledgeContext
       ? `\nUploaded Training Knowledge (PDFs, Code & Docs — prioritize these exact facts when relevant):\n${knowledgeContext}`

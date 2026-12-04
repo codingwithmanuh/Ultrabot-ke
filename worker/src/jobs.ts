@@ -74,9 +74,145 @@ async function fetchTransactions(creds: { email: string; password: string }): Pr
   return data.transactions ?? [];
 }
 
+async function executeWorkerJob(
+  pool: Pool,
+  job: { id: string; type: string; payload: Record<string, unknown> },
+  manager?: WhatsAppSessionManager
+) {
+  if ((job.type === 'WA_CONNECT' || job.type === 'WA_RECONNECT') && manager) {
+    try {
+      const userId = String(job.payload.userId || '');
+      const sessionId = String(job.payload.sessionId || '');
+      await manager.startSession({
+        userId,
+        sessionId,
+        method: job.payload.method === 'pairing_code' ? 'pairing_code' : 'qr',
+        phoneNumber: job.payload.phoneNumber ? String(job.payload.phoneNumber) : undefined,
+        freshAuth: job.type === 'WA_CONNECT' ? Boolean(job.payload.freshAuth ?? true) : false,
+        waitForCodeMs: job.type === 'WA_CONNECT' ? 8_000 : 0,
+      });
+      await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+    } catch (err) {
+      await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+        err instanceof Error ? err.message : 'WhatsApp session start failed',
+        job.id,
+      ]);
+    }
+    return;
+  }
+
+  if (job.type === 'WA_DISCONNECT' && manager) {
+    try {
+      const sessionId = String(job.payload.sessionId || '');
+      const userId = job.payload.userId ? String(job.payload.userId) : undefined;
+      await manager.disconnectSession(sessionId, userId);
+      await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+    } catch (err) {
+      await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+        err instanceof Error ? err.message : 'WhatsApp disconnect failed',
+        job.id,
+      ]);
+    }
+    return;
+  }
+
+  if (job.type === 'WA_SEND_MESSAGE' && manager) {
+    try {
+      await manager.sendTextMessage({
+        userId: String(job.payload.userId || ''),
+        sessionId: String(job.payload.sessionId || ''),
+        to: String(job.payload.to || ''),
+        text: String(job.payload.text || ''),
+        waMessageId: job.payload.waMessageId ? String(job.payload.waMessageId) : undefined,
+      });
+      await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+    } catch (err) {
+      await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+        err instanceof Error ? err.message : 'WhatsApp send failed',
+        job.id,
+      ]);
+    }
+    return;
+  }
+
+  if (job.type === 'LIPWA_POLL') {
+    const creds = await resolveLipwaCreds(pool);
+    if (!creds) {
+      await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = 'No Lipwa credentials' WHERE id = $1`, [
+        job.id,
+      ]);
+      return;
+    }
+
+    const p = job.payload as {
+      paymentId: string;
+      userId: string;
+      planId: string;
+      durationDays: number;
+      phone: string;
+      amountKes: number;
+      pushId: string;
+      startedAtMs: string;
+    };
+    const startedAt = Number(p.startedAtMs);
+    const deadline = startedAt + 80_000;
+    const wantPhone = normPhone(p.phone);
+    const needle = p.pushId.replace(/^ws_CO_/, '');
+    let matched: any = null;
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const txs = await fetchTransactions(creds).catch(() => []);
+      matched = txs.find((t) => {
+        const when = Date.parse(t.payment_date);
+        if (!Number.isFinite(when) || when < startedAt) return false;
+        if (normPhone(t.phone) !== wantPhone) return false;
+        if (Number(t.amount) !== Number(p.amountKes)) return false;
+        if (t.transaction_type !== 'Credit') return false;
+        if (needle && !String(t.reference || '').includes(needle)) return false;
+        return Boolean(t.receipt_number);
+      });
+      if (matched) break;
+    }
+
+    if (matched) {
+      const dup = await pool.query(`SELECT id FROM payments WHERE receipt_number = $1 LIMIT 1`, [
+        matched.receipt_number,
+      ]);
+      if (dup.rowCount === 0) {
+        await pool.query(
+          `UPDATE payments SET status = 'CONFIRMED', receipt_number = $1, raw_response = $2, confirmed_at = NOW()
+           WHERE id = $3 AND status = 'PENDING'`,
+          [matched.receipt_number, JSON.stringify(matched), p.paymentId]
+        );
+        await pool.query(
+          `UPDATE subscriptions
+           SET plan_id = $1, status = 'active', current_period_start = NOW(),
+               current_period_end = NOW() + ($2 || ' days')::interval, updated_at = NOW()
+           WHERE user_id = $3`,
+          [p.planId, String(p.durationDays || 30), p.userId]
+        );
+      }
+      await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+    } else {
+      await pool.query(`UPDATE payments SET status = 'TIMEOUT' WHERE id = $1 AND status = 'PENDING'`, [
+        p.paymentId,
+      ]);
+      await pool.query(
+        `UPDATE worker_jobs SET status = 'failed', last_error = 'STK confirmation timed out' WHERE id = $1`,
+        [job.id]
+      );
+    }
+  }
+}
+
 export function startJobPoller(pool: Pool, manager?: WhatsAppSessionManager) {
+  let polling = false;
   const interval = setInterval(async () => {
+    if (polling) return;
+    polling = true;
     const client = await pool.connect();
+    const claimedJobs: Array<{ id: string; type: string; payload: Record<string, unknown> }> = [];
     try {
       await client.query('BEGIN');
       const claimed = await client.query<{
@@ -88,135 +224,32 @@ export function startJobPoller(pool: Pool, manager?: WhatsAppSessionManager) {
          FROM worker_jobs
          WHERE status = 'pending' AND run_after <= NOW()
          ORDER BY created_at ASC
-         LIMIT 1
+         LIMIT 5
          FOR UPDATE SKIP LOCKED`
       );
 
-      if (claimed.rowCount === 0) {
-        await client.query('COMMIT');
-        return;
+      for (const job of claimed.rows) {
+        await client.query(
+          `UPDATE worker_jobs SET status = 'processing', locked_at = NOW(), attempts = attempts + 1 WHERE id = $1`,
+          [job.id]
+        );
+        claimedJobs.push(job);
       }
-
-      const job = claimed.rows[0];
-      await client.query(
-        `UPDATE worker_jobs SET status = 'processing', locked_at = NOW(), attempts = attempts + 1 WHERE id = $1`,
-        [job.id]
-      );
       await client.query('COMMIT');
-
-      if ((job.type === 'WA_CONNECT' || job.type === 'WA_RECONNECT') && manager) {
-        try {
-          const userId = String(job.payload.userId || '');
-          const sessionId = String(job.payload.sessionId || '');
-          await manager.startSession({
-            userId,
-            sessionId,
-            method: job.payload.method === 'pairing_code' ? 'pairing_code' : 'qr',
-            phoneNumber: job.payload.phoneNumber ? String(job.payload.phoneNumber) : undefined,
-            freshAuth: job.type === 'WA_CONNECT' ? Boolean(job.payload.freshAuth ?? true) : false,
-            waitForCodeMs: job.type === 'WA_CONNECT' ? 8_000 : 0,
-          });
-          await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
-        } catch (err) {
-          await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
-            err instanceof Error ? err.message : 'WhatsApp session start failed',
-            job.id,
-          ]);
-        }
-        return;
-      }
-
-      if (job.type === 'WA_DISCONNECT' && manager) {
-        try {
-          const sessionId = String(job.payload.sessionId || '');
-          const userId = job.payload.userId ? String(job.payload.userId) : undefined;
-          await manager.disconnectSession(sessionId, userId);
-          await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
-        } catch (err) {
-          await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
-            err instanceof Error ? err.message : 'WhatsApp disconnect failed',
-            job.id,
-          ]);
-        }
-        return;
-      }
-
-      if (job.type === 'LIPWA_POLL') {
-        const creds = await resolveLipwaCreds(pool);
-        if (!creds) {
-          await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = 'No Lipwa credentials' WHERE id = $1`, [
-            job.id,
-          ]);
-          return;
-        }
-
-        const p = job.payload as {
-          paymentId: string;
-          userId: string;
-          planId: string;
-          durationDays: number;
-          phone: string;
-          amountKes: number;
-          pushId: string;
-          startedAtMs: string;
-        };
-        const startedAt = Number(p.startedAtMs);
-        const deadline = startedAt + 80_000;
-        const wantPhone = normPhone(p.phone);
-        const needle = p.pushId.replace(/^ws_CO_/, '');
-        let matched: any = null;
-
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 3000));
-          const txs = await fetchTransactions(creds).catch(() => []);
-          matched = txs.find((t) => {
-            const when = Date.parse(t.payment_date);
-            if (!Number.isFinite(when) || when < startedAt) return false;
-            if (normPhone(t.phone) !== wantPhone) return false;
-            if (Number(t.amount) !== Number(p.amountKes)) return false;
-            if (t.transaction_type !== 'Credit') return false;
-            if (needle && !String(t.reference || '').includes(needle)) return false;
-            return Boolean(t.receipt_number);
-          });
-          if (matched) break;
-        }
-
-        if (matched) {
-          const dup = await pool.query(`SELECT id FROM payments WHERE receipt_number = $1 LIMIT 1`, [
-            matched.receipt_number,
-          ]);
-          if (dup.rowCount === 0) {
-            await pool.query(
-              `UPDATE payments SET status = 'CONFIRMED', receipt_number = $1, raw_response = $2, confirmed_at = NOW()
-               WHERE id = $3 AND status = 'PENDING'`,
-              [matched.receipt_number, JSON.stringify(matched), p.paymentId]
-            );
-            await pool.query(
-              `UPDATE subscriptions
-               SET plan_id = $1, status = 'active', current_period_start = NOW(),
-                   current_period_end = NOW() + ($2 || ' days')::interval, updated_at = NOW()
-               WHERE user_id = $3`,
-              [p.planId, String(p.durationDays || 30), p.userId]
-            );
-          }
-          await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
-        } else {
-          await pool.query(`UPDATE payments SET status = 'TIMEOUT' WHERE id = $1 AND status = 'PENDING'`, [
-            p.paymentId,
-          ]);
-          await pool.query(
-            `UPDATE worker_jobs SET status = 'failed', last_error = 'STK confirmation timed out' WHERE id = $1`,
-            [job.id]
-          );
-        }
-      }
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
-      console.error('Worker job error:', err);
+      console.error('Worker job poll error:', err);
     } finally {
       client.release();
+      polling = false;
     }
-  }, 1200);
+
+    for (const job of claimedJobs) {
+      void executeWorkerJob(pool, job, manager).catch((err) => {
+        console.error('Worker job execution error:', err);
+      });
+    }
+  }, 1000);
 
   return () => clearInterval(interval);
 }

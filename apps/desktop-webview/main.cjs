@@ -1,7 +1,7 @@
 const { app, BrowserWindow, shell, Menu } = require('electron');
 const path = require('node:path');
 
-const TARGET_URL = process.env.ULTIMATE_BOT_URL || 'http://localhost:3000';
+const TARGET_URL = process.env.ULTIMATE_BOT_URL || 'https://ultimatebot.vercel.app';
 
 let mainWindow = null;
 

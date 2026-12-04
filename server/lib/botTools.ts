@@ -543,6 +543,9 @@ export async function executeBotPipeline(params: {
     `Persona Style: ${params.personality.personaPreset} (${params.personality.tone} tone)`,
     `Language Preference: ${params.personality.language}`,
     lengthGuide,
+    (params.history ?? []).length === 0 && params.personality.welcomeMessage?.trim()
+      ? `First-Contact Welcome Greeting (incorporate warmly at the start if greeting a new contact): "${params.personality.welcomeMessage.trim()}"`
+      : '',
     `Instructions:\n${params.personality.systemPrompt}`,
     knowledgeContext
       ? `\nUploaded Training Knowledge (PDFs, Code & Docs — prioritize these exact facts when relevant):\n${knowledgeContext}`

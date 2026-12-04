@@ -31,7 +31,7 @@ interface WaConnectionState {
   lastConnectedAt: string | null;
   lastActivityAt: string | null;
   workerConfigured: boolean;
-  engineMode?: 'built-in' | 'external' | 'worker_required';
+  engineMode?: 'built-in' | 'external' | 'worker_queue' | 'worker_required';
 }
 
 const WHATSAPP_HELP_URL =
@@ -208,6 +208,17 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
           </div>
 
           <div className="flex items-center gap-3">
+            {wa?.engineMode && (
+              <span className="hidden rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-zinc-400 sm:inline">
+                {wa.engineMode === 'external'
+                  ? 'External Worker'
+                  : wa.engineMode === 'worker_queue'
+                    ? 'Worker Synced'
+                    : wa.engineMode === 'worker_required'
+                      ? 'Worker Offline'
+                      : 'Built-In Worker'}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => void loadState()}

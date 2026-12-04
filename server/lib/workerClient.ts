@@ -18,41 +18,65 @@ export async function getWhatsAppEngineMode(): Promise<{
   mode: WhatsAppEngineMode;
   remoteUrl: string;
   activeSockets: number;
+  lastHeartbeatAt: string | null;
 }> {
-  const remoteUrl = await store.getWorkerUrl();
+  const [remoteUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
+
   if (remoteUrl) {
-    let activeSockets = 0;
     try {
       const health = await fetch(`${remoteUrl.replace(/\/$/, '')}/health`, {
         signal: AbortSignal.timeout(3500),
       });
       if (health.ok) {
         const json = (await health.json().catch(() => ({}))) as { activeSessions?: number };
-        if (typeof json.activeSessions === 'number') {
-          activeSockets = json.activeSessions;
-        }
+        const activeSockets =
+          typeof json.activeSessions === 'number' ? json.activeSessions : heartbeat.activeSessions;
+        return {
+          ready: true,
+          mode: 'external',
+          remoteUrl,
+          activeSockets,
+          lastHeartbeatAt: heartbeat.lastSeenAt,
+        };
       }
     } catch {
-      // remote worker might be unreachable; leave activeSockets = 0
+      // remote HTTP health check failed; check DB heartbeat below
     }
-    return { ready: true, mode: 'external', remoteUrl, activeSockets };
-  }
-
-  if (isRunningOnVercel()) {
-    const heartbeat = await store.getWorkerHeartbeat();
     if (heartbeat.alive) {
       return {
         ready: true,
         mode: 'worker_queue',
-        remoteUrl: '',
+        remoteUrl,
         activeSockets: heartbeat.activeSessions,
+        lastHeartbeatAt: heartbeat.lastSeenAt,
       };
     }
+    return {
+      ready: !isRunningOnVercel(),
+      mode: 'external',
+      remoteUrl,
+      activeSockets: 0,
+      lastHeartbeatAt: heartbeat.lastSeenAt,
+    };
+  }
+
+  if (heartbeat.alive) {
+    return {
+      ready: true,
+      mode: 'worker_queue',
+      remoteUrl: '',
+      activeSockets: heartbeat.activeSessions,
+      lastHeartbeatAt: heartbeat.lastSeenAt,
+    };
+  }
+
+  if (isRunningOnVercel()) {
     return {
       ready: false,
       mode: 'worker_required',
       remoteUrl: '',
       activeSockets: 0,
+      lastHeartbeatAt: heartbeat.lastSeenAt,
     };
   }
 
@@ -62,107 +86,148 @@ export async function getWhatsAppEngineMode(): Promise<{
     mode: 'built-in',
     remoteUrl: '',
     activeSockets: embeddedWhatsAppEngine.activeSocketCount(),
+    lastHeartbeatAt: null,
   };
+}
+
+async function dispatchViaWorkerQueue<T>(path: string, payload: Record<string, unknown>): Promise<T> {
+  const jobType =
+    path === '/internal/whatsapp/connect'
+      ? 'WA_CONNECT'
+      : path === '/internal/whatsapp/reconnect'
+        ? 'WA_RECONNECT'
+        : path === '/internal/whatsapp/disconnect'
+          ? 'WA_DISCONNECT'
+          : path === '/internal/whatsapp/send'
+            ? 'WA_SEND_MESSAGE'
+            : null;
+  if (!jobType) throw new Error('Unknown WhatsApp operation');
+
+  const jobId = await store.enqueueWorkerJob(jobType, payload);
+
+  if (jobType === 'WA_CONNECT' && payload.userId) {
+    const deadline = Date.now() + 7_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      const latest = await store.getOrCreateBotConnection(String(payload.userId));
+      if (latest.qrCode || latest.pairingCode || latest.status === 'connected' || latest.status === 'error') {
+        return {
+          ok: true,
+          qr: latest.qrCode ?? undefined,
+          pairingCode: latest.pairingCode ?? undefined,
+        } as T;
+      }
+    }
+  }
+
+  if (jobType === 'WA_SEND_MESSAGE') {
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 400));
+      const job = await store.getWorkerJobStatus(jobId);
+      if (job?.status === 'completed') {
+        return { ok: true, waMessageId: payload.waMessageId } as T;
+      }
+      if (job?.status === 'failed') {
+        throw new Error(job.lastError || 'WhatsApp worker failed to deliver message');
+      }
+    }
+  }
+
+  return { ok: true } as T;
 }
 
 export async function callWorker<T = Record<string, unknown>>(
   path: string,
   payload: Record<string, unknown>
 ): Promise<T> {
-  const baseUrl = await store.getWorkerUrl();
+  const [baseUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
 
-  if (!baseUrl) {
-    if (isRunningOnVercel()) {
-      const heartbeat = await store.getWorkerHeartbeat();
-      if (!heartbeat.alive) {
-        throw new Error(
-          'Start the persistent /worker process with your DATABASE_URL so WhatsApp can stay connected 24/7 (no WHATSAPP_WORKER_URL or extra secrets needed once /worker is running).'
-        );
+  if (baseUrl) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(baseUrl);
+    } catch {
+      throw new Error('Configured WhatsApp worker URL is invalid');
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('WhatsApp worker URL must use http:// or https://');
+    }
+    if (
+      isRunningOnVercel() &&
+      (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === '0.0.0.0')
+    ) {
+      if (heartbeat.alive) {
+        return dispatchViaWorkerQueue<T>(path, payload);
       }
+      throw new Error('WHATSAPP_WORKER_URL cannot point to localhost in production.');
+    }
 
-      const jobType =
-        path === '/internal/whatsapp/connect'
-          ? 'WA_CONNECT'
-          : path === '/internal/whatsapp/reconnect'
-            ? 'WA_RECONNECT'
-            : path === '/internal/whatsapp/disconnect'
-              ? 'WA_DISCONNECT'
-              : null;
-      if (!jobType) throw new Error('Unknown WhatsApp operation');
+    const rawBody = JSON.stringify(payload);
+    const { timestamp, signature } = signWorkerPayload(rawBody);
 
-      await store.enqueueWorkerJob(jobType, payload);
+    try {
+      const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-worker-timestamp': timestamp,
+          'x-worker-signature': signature,
+        },
+        body: rawBody,
+        signal: AbortSignal.timeout(20_000),
+      });
 
-      if (jobType === 'WA_CONNECT' && payload.userId) {
-        const deadline = Date.now() + 7_000;
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 700));
-          const latest = await store.getOrCreateBotConnection(String(payload.userId));
-          if (latest.qrCode || latest.pairingCode || latest.status === 'connected' || latest.status === 'error') {
-            return {
-              ok: true,
-              qr: latest.qrCode ?? undefined,
-              pairingCode: latest.pairingCode ?? undefined,
-            } as T;
-          }
-        }
+      const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `WhatsApp worker returned HTTP ${res.status}`);
       }
-      return { ok: true } as T;
+      return data;
+    } catch (err) {
+      if (heartbeat.alive) {
+        return dispatchViaWorkerQueue<T>(path, payload);
+      }
+      throw err;
     }
-
-    const { embeddedWhatsAppEngine } = await import('./whatsappEngine.js');
-    if (path === '/internal/whatsapp/connect' || path === '/internal/whatsapp/reconnect') {
-      const codeResult = await embeddedWhatsAppEngine.startSession({
-        userId: String(payload.userId),
-        sessionId: String(payload.sessionId),
-        method: payload.method === 'qr' ? 'qr' : 'pairing_code',
-        phoneNumber: payload.phoneNumber ? String(payload.phoneNumber) : undefined,
-        freshAuth: Boolean(payload.freshAuth),
-        waitForCodeMs: 8_000,
-      });
-      return { ok: true, ...codeResult } as T;
-    }
-    if (path === '/internal/whatsapp/disconnect') {
-      await embeddedWhatsAppEngine.disconnectSession(String(payload.sessionId), {
-        userId: payload.userId ? String(payload.userId) : undefined,
-      });
-      return { ok: true } as T;
-    }
-    throw new Error('Unknown WhatsApp operation');
   }
 
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(baseUrl);
-  } catch {
-    throw new Error('Configured WhatsApp worker URL is invalid');
-  }
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    throw new Error('WhatsApp worker URL must use http:// or https://');
-  }
-  if (
-    isRunningOnVercel() &&
-    (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === '0.0.0.0')
-  ) {
-    throw new Error('WHATSAPP_WORKER_URL cannot point to localhost in production.');
+  if (heartbeat.alive) {
+    return dispatchViaWorkerQueue<T>(path, payload);
   }
 
-  const rawBody = JSON.stringify(payload);
-  const { timestamp, signature } = signWorkerPayload(rawBody);
-
-  const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-worker-timestamp': timestamp,
-      'x-worker-signature': signature,
-    },
-    body: rawBody,
-    signal: AbortSignal.timeout(20_000),
-  });
-
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `WhatsApp worker returned HTTP ${res.status}`);
+  if (isRunningOnVercel()) {
+    throw new Error(
+      'Start the persistent /worker process with your DATABASE_URL so WhatsApp can stay connected 24/7.'
+    );
   }
-  return data;
+
+  const { embeddedWhatsAppEngine } = await import('./whatsappEngine.js');
+  if (path === '/internal/whatsapp/connect' || path === '/internal/whatsapp/reconnect') {
+    const codeResult = await embeddedWhatsAppEngine.startSession({
+      userId: String(payload.userId),
+      sessionId: String(payload.sessionId),
+      method: payload.method === 'qr' ? 'qr' : 'pairing_code',
+      phoneNumber: payload.phoneNumber ? String(payload.phoneNumber) : undefined,
+      freshAuth: Boolean(payload.freshAuth),
+      waitForCodeMs: 8_000,
+    });
+    return { ok: true, ...codeResult } as T;
+  }
+  if (path === '/internal/whatsapp/send') {
+    const sent = await embeddedWhatsAppEngine.sendTextMessage({
+      userId: String(payload.userId),
+      sessionId: String(payload.sessionId),
+      to: String(payload.to),
+      text: String(payload.text),
+      waMessageId: payload.waMessageId ? String(payload.waMessageId) : undefined,
+    });
+    return { ok: true, ...sent } as T;
+  }
+  if (path === '/internal/whatsapp/disconnect') {
+    await embeddedWhatsAppEngine.disconnectSession(String(payload.sessionId), {
+      userId: payload.userId ? String(payload.userId) : undefined,
+    });
+    return { ok: true } as T;
+  }
+  throw new Error('Unknown WhatsApp operation');
 }

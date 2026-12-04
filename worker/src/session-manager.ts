@@ -392,18 +392,26 @@ export class WhatsAppSessionManager {
       if (event.type !== 'notify') return;
 
       const ownBareJid = normalizeBareJid(sock.user?.id);
+      const ownBareLid = normalizeBareJid((sock.user as { lid?: string } | undefined)?.lid);
       for (const m of event.messages) {
         const messageId = m.key.id;
-        const remoteJid = m.key.remoteJid;
-        if (!messageId || m.key.fromMe || !remoteJid) continue;
+        const rawRemoteJid = m.key.remoteJid;
+        const altRemoteJid = (m.key as { remoteJidAlt?: string } | undefined)?.remoteJidAlt;
+        if (!messageId || m.key.fromMe || !rawRemoteJid) continue;
         if (
-          remoteJid === 'status@broadcast' ||
-          remoteJid.endsWith('@broadcast') ||
-          remoteJid.endsWith('@newsletter')
+          rawRemoteJid === 'status@broadcast' ||
+          rawRemoteJid.endsWith('@broadcast') ||
+          rawRemoteJid.endsWith('@newsletter')
         ) {
           continue;
         }
-        if (ownBareJid && normalizeBareJid(remoteJid) === ownBareJid) continue;
+        const remoteBare = normalizeBareJid(rawRemoteJid);
+        if ((ownBareJid && remoteBare === ownBareJid) || (ownBareLid && remoteBare === ownBareLid)) continue;
+
+        const remoteJid =
+          rawRemoteJid.endsWith('@lid') && altRemoteJid && altRemoteJid.endsWith('@s.whatsapp.net')
+            ? altRemoteJid
+            : rawRemoteJid;
 
         const extracted = extractIncomingMessage(m.message);
         if (extracted.kind === 'ignore') continue;
@@ -448,16 +456,14 @@ export class WhatsAppSessionManager {
     extracted: Exclude<ExtractedMessage, { kind: 'ignore' }>;
   }) {
     const isGroup = params.remoteJid.endsWith('@g.us');
+    const userRes = await this.pool.query<{ status: string }>(
+      `SELECT status FROM users WHERE id = $1 LIMIT 1`,
+      [params.userId]
+    );
+    if (userRes.rows[0]?.status !== 'active') return;
 
     if (params.extracted.kind === 'unsupported_media') {
       if (isGroup) return;
-
-      const cfgRes = await this.pool.query<{ auto_reply_enabled: boolean; emergency_stop: boolean }>(
-        `SELECT auto_reply_enabled, emergency_stop FROM bot_personalities WHERE user_id = $1 LIMIT 1`,
-        [params.userId]
-      );
-      const cfg = cfgRes.rows[0];
-      if (!cfg || !cfg.auto_reply_enabled || cfg.emergency_stop) return;
 
       const dedup = await this.pool.query(
         `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
@@ -473,6 +479,13 @@ export class WhatsAppSessionManager {
         [params.sessionId]
       );
 
+      const cfgRes = await this.pool.query<{ auto_reply_enabled: boolean; emergency_stop: boolean }>(
+        `SELECT auto_reply_enabled, emergency_stop FROM bot_personalities WHERE user_id = $1 LIMIT 1`,
+        [params.userId]
+      );
+      const cfg = cfgRes.rows[0];
+      if (!cfg || !cfg.auto_reply_enabled || cfg.emergency_stop) return;
+
       const note = `Thanks for sending that ${params.extracted.mediaLabel}. I currently understand text messages best—please type what you need and I will assist right away.`;
       const sent = await params.sock.sendMessage(params.remoteJid, { text: note });
       const outId = sent?.key?.id || `out_${Date.now()}`;
@@ -485,6 +498,15 @@ export class WhatsAppSessionManager {
       return;
     }
 
+    const dedup = await this.pool.query(
+      `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+       VALUES ($1, $2, $3, $4, 'inbound', $5)
+       ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING
+       RETURNING id`,
+      [params.userId, params.sessionId, params.remoteJid, params.messageId, params.extracted.text]
+    );
+    if (dedup.rowCount === 0) return;
+
     await this.pool.query(
       `UPDATE bot_connections SET last_activity_at = NOW(), updated_at = NOW() WHERE session_id = $1`,
       [params.sessionId]
@@ -496,6 +518,7 @@ export class WhatsAppSessionManager {
       remoteJid: params.remoteJid,
       messageId: params.messageId,
       text: params.extracted.text,
+      skipInboundInsert: true,
     });
 
     const trimmed = reply?.trim();
@@ -509,6 +532,64 @@ export class WhatsAppSessionManager {
        ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
       [params.userId, params.sessionId, params.remoteJid, outId, trimmed]
     );
+  }
+
+  async sendTextMessage(params: {
+    userId: string;
+    sessionId: string;
+    to: string;
+    text: string;
+    waMessageId?: string;
+  }): Promise<{ waMessageId: string; remoteJid: string }> {
+    const owns = await this.verifyOwnership(params.userId, params.sessionId);
+    if (!owns) {
+      throw new Error('Forbidden: WhatsApp session ownership check failed');
+    }
+    const sock = this.sockets.get(params.sessionId);
+    if (!sock || !sock.user) {
+      throw new Error('WhatsApp session is not currently connected. Connect or Reconnect first.');
+    }
+
+    const rawTo = params.to.trim();
+    const targetJid = rawTo.includes('@')
+      ? rawTo
+      : `${rawTo.replace(/\D/g, '').replace(/^0/, '254')}@s.whatsapp.net`;
+
+    if (!targetJid || targetJid.startsWith('@')) {
+      throw new Error('Enter a valid recipient phone number or WhatsApp JID.');
+    }
+
+    const sent = await sock.sendMessage(targetJid, { text: params.text.trim() });
+    const outId = sent?.key?.id || params.waMessageId || `manual_${Date.now()}`;
+
+    await this.pool.query(
+      `UPDATE bot_connections SET last_activity_at = NOW(), updated_at = NOW() WHERE session_id = $1`,
+      [params.sessionId]
+    );
+
+    if (params.waMessageId && sent?.key?.id) {
+      const updated = await this.pool.query(
+        `UPDATE bot_messages SET wa_message_id = $1 WHERE session_id = $2 AND wa_message_id = $3 AND direction = 'outbound'`,
+        [outId, params.sessionId, params.waMessageId]
+      );
+      if ((updated.rowCount ?? 0) === 0) {
+        await this.pool.query(
+          `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+           VALUES ($1, $2, $3, $4, 'outbound', $5)
+           ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
+          [params.userId, params.sessionId, targetJid, outId, params.text.trim()]
+        );
+      }
+    } else {
+      await this.pool.query(
+        `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+         VALUES ($1, $2, $3, $4, 'outbound', $5)
+         ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
+        [params.userId, params.sessionId, targetJid, outId, params.text.trim()]
+      );
+    }
+
+    return { waMessageId: outId, remoteJid: targetJid };
   }
 
   async disconnectSession(sessionId: string, userId?: string) {

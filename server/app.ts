@@ -93,8 +93,12 @@ function verifyMutationHeader(req: Request, res: Response, next: NextFunction) {
 export async function createApp() {
   await store.init();
 
-  // Automatically restore connected WhatsApp bots when running on a persistent Node server
-  if (!process.env.VERCEL && !(await store.getWorkerUrl())) {
+  // Automatically restore connected WhatsApp bots only when running standalone without an external /worker
+  const [workerUrlOnBoot, heartbeatOnBoot] = await Promise.all([
+    store.getWorkerUrl(),
+    store.getWorkerHeartbeat(),
+  ]);
+  if (!process.env.VERCEL && !workerUrlOnBoot && !heartbeatOnBoot.alive) {
     import('./lib/whatsappEngine.js')
       .then(({ embeddedWhatsAppEngine }) => embeddedWhatsAppEngine.restoreOnBoot())
       .catch((err) => console.error('[Ultimate Bot] Engine boot warning:', err));
@@ -456,6 +460,95 @@ export async function createApp() {
       res.json({ ok: true, status: 'reconnecting' });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Reconnect failed' });
+    }
+  });
+
+  // === Live WhatsApp Messages Inbox & Reply ===
+  app.get('/api/messages', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const contact = typeof req.query.contact === 'string' ? req.query.contact.trim() : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
+      const limit = Number.isFinite(limitRaw) ? limitRaw : 120;
+
+      const [messages, conn] = await Promise.all([
+        store.listBotMessages(user.id, { contact, limit }),
+        store.getOrCreateBotConnection(user.id),
+      ]);
+
+      res.json({
+        messages,
+        connectionStatus: conn.status,
+        phoneNumber: conn.phoneNumber,
+        lastActivityAt: conn.lastActivityAt,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load messages' });
+    }
+  });
+
+  const sendMessageSchema = z.object({
+    to: z.string().trim().min(5).max(120),
+    text: z.string().trim().min(1).max(3000),
+  });
+
+  app.post('/api/messages/send', rateLimit('wa-send', 40, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = sendMessageSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a recipient and message text' });
+        return;
+      }
+
+      if (!(await isWorkerConfigured())) {
+        res.status(503).json({ error: 'Persistent WhatsApp worker is unavailable right now.' });
+        return;
+      }
+
+      const conn = await store.getOrCreateBotConnection(user.id);
+      if (conn.status !== 'connected') {
+        res.status(409).json({ error: 'Connect your WhatsApp bot first before sending messages.' });
+        return;
+      }
+
+      const rawTo = parsed.data.to.trim();
+      const targetJid = rawTo.includes('@')
+        ? rawTo
+        : `${rawTo.replace(/\D/g, '').replace(/^0/, '254')}@s.whatsapp.net`;
+      if (!targetJid || targetJid.startsWith('@')) {
+        res.status(400).json({ error: 'Enter a valid WhatsApp phone number (e.g. 254712345678).' });
+        return;
+      }
+
+      const clientMsgId = `dash_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const workerRes = await callWorker<{ waMessageId?: string; remoteJid?: string }>(
+        '/internal/whatsapp/send',
+        {
+          userId: user.id,
+          sessionId: conn.sessionId,
+          to: targetJid,
+          text: parsed.data.text,
+          waMessageId: clientMsgId,
+        }
+      );
+
+      const finalId = workerRes.waMessageId || clientMsgId;
+      const finalJid = workerRes.remoteJid || targetJid;
+      await store.saveBotMessageIfNew({
+        userId: user.id,
+        sessionId: conn.sessionId,
+        remoteJid: finalJid,
+        waMessageId: finalId,
+        direction: 'outbound',
+        content: parsed.data.text,
+      });
+
+      res.json({ ok: true, waMessageId: finalId, remoteJid: finalJid });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to send WhatsApp message' });
     }
   });
 

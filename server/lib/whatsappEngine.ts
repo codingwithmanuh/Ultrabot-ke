@@ -168,6 +168,11 @@ class EmbeddedWhatsAppEngine {
       throw new Error('Session ownership verification failed');
     }
 
+    const [workerUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
+    if (workerUrl || heartbeat.alive) {
+      throw new Error('External WhatsApp worker is active; request should route through the worker.');
+    }
+
     this.manualDisconnects.delete(params.sessionId);
     this.stopLocal(params.sessionId);
 
@@ -391,18 +396,26 @@ class EmbeddedWhatsAppEngine {
       if (event.type !== 'notify') return;
 
       const ownBareJid = normalizeBareJid(sock.user?.id);
+      const ownBareLid = normalizeBareJid((sock.user as { lid?: string } | undefined)?.lid);
       for (const m of event.messages) {
         const messageId = m.key.id;
-        const remoteJid = m.key.remoteJid;
-        if (!messageId || m.key.fromMe || !remoteJid) continue;
+        const rawRemoteJid = m.key.remoteJid;
+        const altRemoteJid = (m.key as { remoteJidAlt?: string } | undefined)?.remoteJidAlt;
+        if (!messageId || m.key.fromMe || !rawRemoteJid) continue;
         if (
-          remoteJid === 'status@broadcast' ||
-          remoteJid.endsWith('@broadcast') ||
-          remoteJid.endsWith('@newsletter')
+          rawRemoteJid === 'status@broadcast' ||
+          rawRemoteJid.endsWith('@broadcast') ||
+          rawRemoteJid.endsWith('@newsletter')
         ) {
           continue;
         }
-        if (ownBareJid && normalizeBareJid(remoteJid) === ownBareJid) continue;
+        const remoteBare = normalizeBareJid(rawRemoteJid);
+        if ((ownBareJid && remoteBare === ownBareJid) || (ownBareLid && remoteBare === ownBareLid)) continue;
+
+        const remoteJid =
+          rawRemoteJid.endsWith('@lid') && altRemoteJid && altRemoteJid.endsWith('@s.whatsapp.net')
+            ? altRemoteJid
+            : rawRemoteJid;
 
         const extracted = extractIncomingMessage(m.message);
         if (extracted.kind === 'ignore') continue;
@@ -455,20 +468,6 @@ class EmbeddedWhatsAppEngine {
     ]);
 
     if (!userMeta || userMeta.status !== 'active') return;
-    if (!personality.autoReplyEnabled || personality.emergencyStop) return;
-    if (isGroup && !personality.enableGroupReplies) return;
-
-    const now = Date.now();
-    const isAdmin = userMeta.role === 'admin';
-    const trialOk =
-      subscription.status === 'trialing' &&
-      subscription.trialEndsAt &&
-      new Date(subscription.trialEndsAt).getTime() > now;
-    const activeOk =
-      subscription.status === 'active' &&
-      subscription.currentPeriodEnd &&
-      new Date(subscription.currentPeriodEnd).getTime() > now;
-    if (!isAdmin && !trialOk && !activeOk) return;
 
     if (params.extracted.kind === 'unsupported_media') {
       if (isGroup) return;
@@ -482,6 +481,19 @@ class EmbeddedWhatsAppEngine {
       });
       if (!isNew) return;
       await store.touchBotActivity(params.sessionId);
+
+      if (!personality.autoReplyEnabled || personality.emergencyStop) return;
+      const now = Date.now();
+      const isAdmin = userMeta.role === 'admin';
+      const trialOk =
+        subscription.status === 'trialing' &&
+        subscription.trialEndsAt &&
+        new Date(subscription.trialEndsAt).getTime() > now;
+      const activeOk =
+        subscription.status === 'active' &&
+        subscription.currentPeriodEnd &&
+        new Date(subscription.currentPeriodEnd).getTime() > now;
+      if (!isAdmin && !trialOk && !activeOk) return;
 
       const note = `Thanks for sending that ${params.extracted.mediaLabel}. I currently understand text messages best—please type what you need and I will assist right away.`;
       const sent = await params.sock.sendMessage(params.remoteJid, { text: note });
@@ -509,6 +521,21 @@ class EmbeddedWhatsAppEngine {
     if (!isNew) return;
 
     await store.touchBotActivity(params.sessionId);
+
+    if (!personality.autoReplyEnabled || personality.emergencyStop) return;
+    if (isGroup && !personality.enableGroupReplies) return;
+
+    const now = Date.now();
+    const isAdmin = userMeta.role === 'admin';
+    const trialOk =
+      subscription.status === 'trialing' &&
+      subscription.trialEndsAt &&
+      new Date(subscription.trialEndsAt).getTime() > now;
+    const activeOk =
+      subscription.status === 'active' &&
+      subscription.currentPeriodEnd &&
+      new Date(subscription.currentPeriodEnd).getTime() > now;
+    if (!isAdmin && !trialOk && !activeOk) return;
 
     const history = await store.getBotConversationHistory(
       params.userId,
@@ -553,6 +580,44 @@ class EmbeddedWhatsAppEngine {
     }
   }
 
+  async sendTextMessage(params: {
+    userId: string;
+    sessionId: string;
+    to: string;
+    text: string;
+    waMessageId?: string;
+  }): Promise<{ waMessageId: string; remoteJid: string }> {
+    const conn = await store.getOrCreateBotConnection(params.userId);
+    if (conn.sessionId !== params.sessionId) {
+      throw new Error('Session ownership verification failed');
+    }
+    const sock = this.sockets.get(params.sessionId);
+    if (!sock || !sock.user) {
+      throw new Error('WhatsApp session is not currently connected. Connect or Reconnect first.');
+    }
+
+    const rawTo = params.to.trim();
+    const targetJid = rawTo.includes('@')
+      ? rawTo
+      : `${rawTo.replace(/\D/g, '').replace(/^0/, '254')}@s.whatsapp.net`;
+    if (!targetJid || targetJid.startsWith('@')) {
+      throw new Error('Enter a valid recipient phone number or WhatsApp JID.');
+    }
+
+    const sent = await sock.sendMessage(targetJid, { text: params.text.trim() });
+    const outId = sent?.key?.id || params.waMessageId || `manual_${Date.now()}`;
+    await store.touchBotActivity(params.sessionId);
+    await store.saveBotMessageIfNew({
+      userId: params.userId,
+      sessionId: params.sessionId,
+      remoteJid: targetJid,
+      waMessageId: outId,
+      direction: 'outbound',
+      content: params.text.trim(),
+    });
+    return { waMessageId: outId, remoteJid: targetJid };
+  }
+
   async disconnectSession(sessionId: string, opts?: { userId?: string }) {
     if (opts?.userId) {
       const conn = await store.getOrCreateBotConnection(opts.userId);
@@ -579,6 +644,8 @@ class EmbeddedWhatsAppEngine {
   async restoreOnBoot() {
     if (this.booted) return;
     this.booted = true;
+    const [workerUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
+    if (workerUrl || heartbeat.alive) return;
     const sessions = await store.listActiveBotSessions();
     for (const s of sessions) {
       void this.startSession({

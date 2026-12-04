@@ -101,6 +101,9 @@ const server = http.createServer(async (req, res) => {
       method?: 'pairing_code' | 'qr';
       phoneNumber?: string;
       freshAuth?: boolean;
+      to?: string;
+      text?: string;
+      waMessageId?: string;
     };
 
     if (!body.sessionId) {
@@ -132,6 +135,24 @@ const server = http.createServer(async (req, res) => {
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, ...result }));
+      return;
+    }
+
+    if (req.url === '/internal/whatsapp/send') {
+      if (!body.userId || !body.to || !body.text) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'userId, to, and text are required' }));
+        return;
+      }
+      const sent = await manager.sendTextMessage({
+        userId: body.userId,
+        sessionId: body.sessionId,
+        to: body.to,
+        text: body.text,
+        waMessageId: body.waMessageId,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ...sent }));
       return;
     }
 

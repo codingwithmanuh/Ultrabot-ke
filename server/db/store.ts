@@ -1437,7 +1437,7 @@ export const store = {
         .from(schema.botMessages)
         .where(eq(schema.botMessages.userId, userId))
         .orderBy(desc(schema.botMessages.createdAt))
-        .limit(25);
+        .limit(100);
       return {
         personality: { ...personality, updatedAt: personality.updatedAt.toISOString() },
         subscription: {
@@ -1507,8 +1507,33 @@ export const store = {
       recentMessages: db.botMessages
         .filter((m) => m.userId === userId)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        .slice(0, 25),
+        .slice(0, 100),
     };
+  },
+
+  async listBotMessages(
+    userId: string,
+    opts?: { contact?: string; limit?: number }
+  ): Promise<BotMessageRecord[]> {
+    const cap = Math.min(250, Math.max(10, opts?.limit ?? 120));
+    const contact = opts?.contact?.trim();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const whereClause = contact
+        ? and(eq(schema.botMessages.userId, userId), eq(schema.botMessages.remoteJid, contact))
+        : eq(schema.botMessages.userId, userId);
+      const rows = await getNeon()
+        .select()
+        .from(schema.botMessages)
+        .where(whereClause)
+        .orderBy(desc(schema.botMessages.createdAt))
+        .limit(cap);
+      return rows.map((m) => ({ ...m, createdAt: m.createdAt.toISOString() }));
+    }
+    return readLocalDb()
+      .botMessages.filter((m) => m.userId === userId && (!contact || m.remoteJid === contact))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, cap);
   },
 
   async updateBotPersonality(
@@ -1892,7 +1917,11 @@ export const store = {
   },
 
   async getAdminOverview() {
-    const [lipwaCreds, workerUrl] = await Promise.all([this.getLipwaCredentials(), this.getWorkerUrl()]);
+    const [lipwaCreds, workerUrl, workerHeartbeat] = await Promise.all([
+      this.getLipwaCredentials(),
+      this.getWorkerUrl(),
+      this.getWorkerHeartbeat(),
+    ]);
     if (hasNeonUrl()) {
       await ensureNeonTablesAndSeed();
       const db = getNeon();
@@ -1925,8 +1954,21 @@ export const store = {
       const logs = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(50);
       const usageRows = await db.select().from(schema.aiUsage).orderBy(desc(schema.aiUsage.createdAt)).limit(500);
       const msgCountRes = await db.select({ count: dSql<number>`count(*)::int` }).from(schema.botMessages);
+      const recentMsgs = await db
+        .select({
+          id: schema.botMessages.id,
+          userId: schema.botMessages.userId,
+          remoteJid: schema.botMessages.remoteJid,
+          direction: schema.botMessages.direction,
+          content: schema.botMessages.content,
+          createdAt: schema.botMessages.createdAt,
+        })
+        .from(schema.botMessages)
+        .orderBy(desc(schema.botMessages.createdAt))
+        .limit(40);
 
       const totalTokens = usageRows.reduce((sum, u) => sum + u.totalTokens, 0);
+      const userMap = new Map(customers.map((c) => [c.id, c.phone ? `+${c.phone}` : c.fullName]));
 
       return {
         customers: customers.map((c) => ({
@@ -1955,12 +1997,18 @@ export const store = {
           createdAt: p.createdAt.toISOString(),
         })),
         logs: logs.map((l) => ({ ...l, createdAt: l.createdAt.toISOString() })),
+        recentMessages: recentMsgs.map((m) => ({
+          ...m,
+          ownerLabel: userMap.get(m.userId) || 'User',
+          createdAt: m.createdAt.toISOString(),
+        })),
         lipwa: {
           configured: Boolean(lipwaCreds),
           email: lipwaCreds?.email ?? '',
           channelId: lipwaCreds?.channelId ?? '',
         },
         workerUrl,
+        workerHeartbeat,
         aiUsageSummary: {
           totalTokens,
           totalRequests: usageRows.length,
@@ -1993,6 +2041,7 @@ export const store = {
         };
       });
 
+    const userMap = new Map(customers.map((c) => [c.id, c.phone ? `+${c.phone}` : c.fullName]));
     return {
       customers,
       providers: db.aiProviders.map((p) => ({
@@ -2010,12 +2059,25 @@ export const store = {
       plans: [...db.subscriptionPlans].sort((a, b) => a.priceKes - b.priceKes),
       recentPayments: [...db.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40),
       logs: [...db.auditLogs].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50),
+      recentMessages: [...db.botMessages]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 40)
+        .map((m) => ({
+          id: m.id,
+          userId: m.userId,
+          remoteJid: m.remoteJid,
+          direction: m.direction,
+          content: m.content,
+          ownerLabel: userMap.get(m.userId) || 'User',
+          createdAt: m.createdAt,
+        })),
       lipwa: {
         configured: Boolean(lipwaCreds),
         email: lipwaCreds?.email ?? '',
         channelId: lipwaCreds?.channelId ?? '',
       },
       workerUrl,
+      workerHeartbeat,
       aiUsageSummary: {
         totalTokens: db.aiUsage.reduce((sum, u) => sum + u.totalTokens, 0),
         totalRequests: db.aiUsage.length,
@@ -2263,6 +2325,20 @@ export const store = {
     });
     writeLocalDb(db);
     return id;
+  },
+
+  async getWorkerJobStatus(jobId: string): Promise<{ status: string; lastError: string | null } | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select({ status: schema.workerJobs.status, lastError: schema.workerJobs.lastError })
+        .from(schema.workerJobs)
+        .where(eq(schema.workerJobs.id, jobId))
+        .limit(1);
+      return row ?? null;
+    }
+    const job = readLocalDb().workerJobs.find((j) => j.id === jobId);
+    return job ? { status: job.status, lastError: job.lastError } : null;
   },
 
   async updatePlan(

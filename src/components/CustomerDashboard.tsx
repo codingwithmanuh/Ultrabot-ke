@@ -173,6 +173,18 @@ function previewMusicPersona(genres: string[], artists: string): string {
   return 'Balanced Personal Voice — adaptable, clear, and naturally conversational.';
 }
 
+function formatContactLabel(jid: string): { label: string; isGroup: boolean } {
+  if (!jid) return { label: 'Unknown', isGroup: false };
+  if (jid.endsWith('@g.us')) {
+    return { label: `Group (${jid.split('@')[0].slice(-8)})`, isGroup: true };
+  }
+  const bare = jid.split(':')[0].split('@')[0];
+  if (/^\d{9,15}$/.test(bare)) {
+    return { label: `+${bare}`, isGroup: false };
+  }
+  return { label: bare || jid, isGroup: false };
+}
+
 interface SurveyCalibrationResponse {
   dossierTitle: string;
   calculatedPrompt: string;
@@ -352,9 +364,16 @@ export default function CustomerDashboard({
   const [testError, setTestError] = useState('');
   const [testingAi, setTestingAi] = useState(false);
 
-  // Messages filter
+  // Messages & live inbox state
   const [msgFilter, setMsgFilter] = useState<'all' | 'inbound' | 'outbound'>('all');
   const [msgQuery, setMsgQuery] = useState('');
+  const [msgViewMode, setMsgViewMode] = useState<'threads' | 'table'>('threads');
+  const [selectedContact, setSelectedContact] = useState<string>('');
+  const [newRecipient, setNewRecipient] = useState<string>('');
+  const [replyText, setReplyText] = useState<string>('');
+  const [sendingMsg, setSendingMsg] = useState(false);
+  const [msgError, setMsgError] = useState('');
+  const [waStatus, setWaStatus] = useState<string>('disconnected');
 
   // Billing state
   const [mpesaPhone, setMpesaPhone] = useState(initialMiscDraft?.mpesaPhone || user.phone || '');
@@ -515,9 +534,31 @@ export default function CustomerDashboard({
     }
   }, [personalityDraftKey, user.role]);
 
+  const loadMessages = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        messages: RecentMessage[];
+        connectionStatus?: string;
+      }>('/api/messages?limit=120');
+      setRecentMessages(res.messages || []);
+      if (res.connectionStatus) setWaStatus(res.connectionStatus);
+    } catch {
+      // ignore transient message poll errors
+    }
+  }, []);
+
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
+
+  // Live WhatsApp message streaming poll (faster on WhatsApp & Messages tabs)
+  useEffect(() => {
+    const intervalMs = tab === 'whatsapp' || tab === 'activity' ? 3000 : 10000;
+    const timer = setInterval(() => {
+      void loadMessages();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [loadMessages, tab]);
 
   // Persist active tab locally
   useEffect(() => {
@@ -933,6 +974,31 @@ export default function CustomerDashboard({
     }
   }
 
+  async function sendWhatsAppReply(e: React.FormEvent) {
+    e.preventDefault();
+    const target = (selectedContact === '__new__' ? newRecipient : selectedContact).trim();
+    const text = replyText.trim();
+    if (!target || !text) return;
+    setSendingMsg(true);
+    setMsgError('');
+    try {
+      const res = await apiFetch<{ ok: boolean; remoteJid: string }>('/api/messages/send', {
+        method: 'POST',
+        body: JSON.stringify({ to: target, text }),
+      });
+      setReplyText('');
+      if (res.remoteJid) {
+        setSelectedContact(res.remoteJid);
+        setNewRecipient('');
+      }
+      await loadMessages();
+    } catch (err) {
+      setMsgError(err instanceof Error ? err.message : 'Unable to send WhatsApp message');
+    } finally {
+      setSendingMsg(false);
+    }
+  }
+
   if (loadingWorkspace) {
     return (
       <NeonBootLoader
@@ -954,10 +1020,63 @@ export default function CustomerDashboard({
     if (msgFilter !== 'all' && m.direction !== msgFilter) return false;
     if (msgQuery.trim()) {
       const q = msgQuery.toLowerCase();
-      return m.content.toLowerCase().includes(q) || m.remoteJid.toLowerCase().includes(q);
+      return (
+        m.content.toLowerCase().includes(q) ||
+        m.remoteJid.toLowerCase().includes(q) ||
+        formatContactLabel(m.remoteJid).label.toLowerCase().includes(q)
+      );
     }
     return true;
   });
+
+  const conversationThreads = (() => {
+    const map = new Map<
+      string,
+      {
+        remoteJid: string;
+        label: string;
+        isGroup: boolean;
+        lastMessage: RecentMessage;
+        count: number;
+      }
+    >();
+    for (const m of recentMessages) {
+      const existing = map.get(m.remoteJid);
+      const formatted = formatContactLabel(m.remoteJid);
+      if (!existing) {
+        map.set(m.remoteJid, {
+          remoteJid: m.remoteJid,
+          label: formatted.label,
+          isGroup: formatted.isGroup,
+          lastMessage: m,
+          count: 1,
+        });
+      } else {
+        existing.count += 1;
+        if (m.createdAt > existing.lastMessage.createdAt) {
+          existing.lastMessage = m;
+        }
+      }
+    }
+    const list = [...map.values()].sort((a, b) =>
+      b.lastMessage.createdAt.localeCompare(a.lastMessage.createdAt)
+    );
+    if (!msgQuery.trim()) return list;
+    const q = msgQuery.toLowerCase();
+    return list.filter(
+      (t) =>
+        t.label.toLowerCase().includes(q) ||
+        t.remoteJid.toLowerCase().includes(q) ||
+        t.lastMessage.content.toLowerCase().includes(q)
+    );
+  })();
+
+  const activeThreadContact =
+    selectedContact || conversationThreads[0]?.remoteJid || '__new__';
+
+  const activeThreadMessages = recentMessages
+    .filter((m) => m.remoteJid === activeThreadContact)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
   const aiReadyLabel =
     activeProviderCount > 0
@@ -1016,6 +1135,11 @@ export default function CustomerDashboard({
                 {item.key === 'train' && knowledgeDocs.length > 0 && (
                   <span className="rounded-md bg-[#00FF88]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00FF88]">
                     {knowledgeDocs.length}
+                  </span>
+                )}
+                {item.key === 'activity' && recentMessages.length > 0 && (
+                  <span className="rounded-md bg-[#00A3FF]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00A3FF]">
+                    {recentMessages.length}
                   </span>
                 )}
               </button>
@@ -1124,7 +1248,87 @@ export default function CustomerDashboard({
         </header>
 
         <main className="mx-auto max-w-5xl space-y-6 p-4 pb-28 sm:p-6 lg:pb-12">
-          {tab === 'whatsapp' && <WhatsAppConnectCard onConnectedChange={() => void loadWorkspace()} />}
+          {tab === 'whatsapp' && (
+            <div className="space-y-6">
+              <WhatsAppConnectCard
+                onConnectedChange={() => {
+                  void loadWorkspace();
+                  void loadMessages();
+                }}
+              />
+
+              {/* Live WhatsApp Messages Preview right inside WhatsApp Link tab */}
+              <section className="glass-card rounded-2xl p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
+                  <div>
+                    <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+                      <MessageCircle className="h-4 w-4 text-[#00FF88]" /> Live WhatsApp Messages (
+                      {recentMessages.length})
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      Incoming chats and bot replies appear here automatically in real time.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void loadMessages()}
+                      className="rounded-lg border border-white/10 bg-black/50 p-2 text-zinc-300 hover:border-[#00FF88] hover:text-[#00FF88]"
+                      aria-label="Refresh live messages"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab('activity')}
+                      className="rounded-xl border border-[#00FF88]/40 bg-[#00FF88]/10 px-3.5 py-1.5 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black"
+                    >
+                      Open Inbox &amp; Reply
+                    </button>
+                  </div>
+                </div>
+
+                {recentMessages.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-zinc-500">
+                    No WhatsApp messages logged yet. Once linked, any incoming chat or bot reply will show up here automatically.
+                  </p>
+                ) : (
+                  <div className="mt-4 space-y-2.5">
+                    {recentMessages.slice(0, 5).map((m) => {
+                      const who = formatContactLabel(m.remoteJid);
+                      return (
+                        <div
+                          key={m.id}
+                          onClick={() => {
+                            setSelectedContact(m.remoteJid);
+                            setTab('activity');
+                          }}
+                          className="flex cursor-pointer flex-wrap items-start justify-between gap-2 rounded-xl border border-white/10 bg-black/45 px-4 py-3 text-xs transition-colors hover:border-[#00FF88]/40"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`font-mono text-[10px] font-semibold uppercase ${
+                                  m.direction === 'inbound' ? 'text-[#00A3FF]' : 'text-[#00FF88]'
+                                }`}
+                              >
+                                {m.direction === 'inbound' ? 'Inbound' : 'Bot Reply'}
+                              </span>
+                              <span className="font-mono text-zinc-300">{who.label}</span>
+                            </div>
+                            <p className="mt-1 line-clamp-2 text-zinc-200">{m.content}</p>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
+                            {new Date(m.createdAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
 
           {tab === 'ai' && (
             <div className="space-y-6">
@@ -2005,33 +2209,57 @@ export default function CustomerDashboard({
             <section className="glass-card rounded-2xl p-6">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
                 <div>
-                  <h2 className="font-display text-base font-semibold text-white">WhatsApp Message History</h2>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    WhatsApp Messages ({recentMessages.length})
+                  </h2>
                   <p className="text-xs text-zinc-400">
-                    Recent chats handled automatically by your bot.
+                    Live incoming chats, AI replies, and manual WhatsApp replies synced from your worker.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex rounded-xl border border-white/10 bg-black/50 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setMsgViewMode('threads')}
+                      className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                        msgViewMode === 'threads' ? 'bg-[#00FF88] text-black' : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      Chats
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMsgViewMode('table')}
+                      className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                        msgViewMode === 'table' ? 'bg-[#00FF88] text-black' : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      All Log
+                    </button>
+                  </div>
                   <div className="relative">
                     <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-zinc-500" />
                     <input
                       value={msgQuery}
                       onChange={(e) => setMsgQuery(e.target.value)}
-                      placeholder="Filter messages..."
+                      placeholder="Filter messages or number..."
                       className="glass-input rounded-xl py-1.5 pr-3 pl-8 text-xs text-white"
                     />
                   </div>
-                  <select
-                    value={msgFilter}
-                    onChange={(e) => setMsgFilter(e.target.value as 'all' | 'inbound' | 'outbound')}
-                    className="glass-input rounded-xl px-3 py-1.5 text-xs text-white"
-                  >
-                    <option value="all">All</option>
-                    <option value="inbound">Inbound</option>
-                    <option value="outbound">Outbound</option>
-                  </select>
+                  {msgViewMode === 'table' && (
+                    <select
+                      value={msgFilter}
+                      onChange={(e) => setMsgFilter(e.target.value as 'all' | 'inbound' | 'outbound')}
+                      className="glass-input rounded-xl px-3 py-1.5 text-xs text-white"
+                    >
+                      <option value="all">All</option>
+                      <option value="inbound">Inbound</option>
+                      <option value="outbound">Outbound</option>
+                    </select>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void loadWorkspace()}
+                    onClick={() => void loadMessages()}
                     className="rounded-xl border border-white/15 bg-black/50 p-2 text-zinc-300 hover:border-[#00FF88] hover:text-[#00FF88]"
                     aria-label="Refresh messages"
                   >
@@ -2040,7 +2268,158 @@ export default function CustomerDashboard({
                 </div>
               </div>
 
-              {filteredMessages.length === 0 ? (
+              {msgViewMode === 'threads' ? (
+                <div className="mt-5 grid gap-4 lg:grid-cols-12">
+                  {/* Conversation List */}
+                  <div className="space-y-2 lg:col-span-4">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Conversations ({conversationThreads.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedContact('__new__');
+                          setMsgError('');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#00FF88]/40 bg-[#00FF88]/10 px-2.5 py-1 text-[11px] font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black"
+                      >
+                        <Plus className="h-3 w-3" /> New Chat
+                      </button>
+                    </div>
+
+                    <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+                      {conversationThreads.length === 0 ? (
+                        <div className="rounded-xl border border-white/10 bg-black/40 p-5 text-center text-xs text-zinc-500">
+                          <p>No conversations yet.</p>
+                          {waStatus !== 'connected' && (
+                            <button
+                              type="button"
+                              onClick={() => setTab('whatsapp')}
+                              className="neon-glow-btn mt-3 rounded-xl bg-[#00FF88] px-3.5 py-1.5 text-[11px] font-semibold text-black"
+                            >
+                              Connect WhatsApp
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        conversationThreads.map((t) => {
+                          const active = activeThreadContact === t.remoteJid;
+                          return (
+                            <button
+                              key={t.remoteJid}
+                              type="button"
+                              onClick={() => {
+                                setSelectedContact(t.remoteJid);
+                                setMsgError('');
+                              }}
+                              className={`w-full rounded-xl p-3 text-left text-xs transition-all ${
+                                active
+                                  ? 'neon-glow-card'
+                                  : 'border border-white/10 bg-black/45 hover:border-[#00FF88]/40'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-mono font-semibold text-white">{t.label}</span>
+                                <span className="shrink-0 font-mono text-[10px] text-zinc-500">{t.count}</span>
+                              </div>
+                              <p className="mt-1 truncate text-[11px] text-zinc-400">
+                                {t.lastMessage.direction === 'outbound' ? 'You: ' : ''}
+                                {t.lastMessage.content}
+                              </p>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Active Thread & Composer */}
+                  <div className="flex flex-col justify-between rounded-xl border border-white/10 bg-black/50 p-4 lg:col-span-8">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                      {activeThreadContact === '__new__' ? (
+                        <input
+                          type="tel"
+                          value={newRecipient}
+                          onChange={(e) => setNewRecipient(e.target.value)}
+                          placeholder="Recipient WhatsApp number (e.g. 254712345678)"
+                          className="glass-input w-full rounded-xl px-3 py-2 font-mono text-xs text-white"
+                        />
+                      ) : (
+                        <div>
+                          <p className="font-mono text-sm font-semibold text-white">
+                            {formatContactLabel(activeThreadContact).label}
+                          </p>
+                          <p className="font-mono text-[10px] text-zinc-500">{activeThreadContact}</p>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="my-4 max-h-[320px] min-h-[200px] space-y-2.5 overflow-y-auto pr-1 text-xs">
+                      {activeThreadContact === '__new__' ? (
+                        <p className="py-12 text-center text-zinc-500">
+                          Enter a WhatsApp number above and type your message below to send directly.
+                        </p>
+                      ) : activeThreadMessages.length === 0 ? (
+                        <p className="py-12 text-center text-zinc-500">No messages in this thread yet.</p>
+                      ) : (
+                        activeThreadMessages.map((m) => (
+                          <div
+                            key={m.id}
+                            className={`flex ${m.direction === 'outbound' ? 'justify-end' : 'justify-start'}`}
+                          >
+                            <div
+                              className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 ${
+                                m.direction === 'outbound'
+                                  ? 'border border-[#00FF88]/40 bg-[#00FF88]/10 text-zinc-100'
+                                  : 'border border-white/10 bg-white/[0.04] text-zinc-200'
+                              }`}
+                            >
+                              <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
+                              <p className="mt-1 text-right font-mono text-[10px] tabular-nums text-zinc-500">
+                                {m.direction === 'outbound' ? 'Sent · ' : 'Received · '}
+                                {new Date(m.createdAt).toLocaleTimeString()}
+                              </p>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <form onSubmit={sendWhatsAppReply} className="space-y-2 border-t border-white/10 pt-3">
+                      {msgError && (
+                        <p className="rounded-lg border border-red-900/60 bg-red-950/35 px-3 py-2 text-[11px] text-red-400">
+                          {msgError}
+                        </p>
+                      )}
+                      <div className="flex gap-2">
+                        <input
+                          value={replyText}
+                          onChange={(e) => setReplyText(e.target.value)}
+                          placeholder={
+                            waStatus === 'connected'
+                              ? 'Type a manual WhatsApp reply...'
+                              : 'Connect WhatsApp first to send messages directly'
+                          }
+                          className="glass-input flex-1 rounded-xl px-3.5 py-2 text-xs text-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={
+                            sendingMsg ||
+                            !replyText.trim() ||
+                            (activeThreadContact === '__new__' && !newRecipient.trim())
+                          }
+                          className="neon-glow-btn inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black disabled:opacity-40"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          {sendingMsg ? 'Sending...' : 'Send'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              ) : filteredMessages.length === 0 ? (
                 <div className="py-12 text-center">
                   <p className="text-sm text-zinc-400">
                     {recentMessages.length === 0
@@ -2078,10 +2457,12 @@ export default function CustomerDashboard({
                           >
                             {m.direction.toUpperCase()}
                           </td>
-                          <td className="py-2.5 pr-4 font-mono text-zinc-400">{m.remoteJid}</td>
+                          <td className="py-2.5 pr-4 font-mono text-zinc-300">
+                            {formatContactLabel(m.remoteJid).label}
+                          </td>
                           <td className="py-2.5 pr-4 text-zinc-200">{m.content}</td>
                           <td className="py-2.5 text-right font-mono tabular-nums text-zinc-500">
-                            {new Date(m.createdAt).toLocaleTimeString()}
+                            {new Date(m.createdAt).toLocaleString()}
                           </td>
                         </tr>
                       ))}
@@ -2232,7 +2613,12 @@ export default function CustomerDashboard({
           key: n.key,
           label: n.shortLabel,
           icon: n.icon,
-          badge: n.key === 'train' && knowledgeDocs.length > 0 ? knowledgeDocs.length : undefined,
+          badge:
+            n.key === 'train' && knowledgeDocs.length > 0
+              ? knowledgeDocs.length
+              : n.key === 'activity' && recentMessages.length > 0
+                ? recentMessages.length
+                : undefined,
         }))}
       />
     </div>
