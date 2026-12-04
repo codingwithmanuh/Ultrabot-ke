@@ -1953,9 +1953,9 @@ export default function AdminDashboard({
                   <Server className="h-4 w-4 text-[#00FF88]" /> WhatsApp Persistent Worker Engine
                 </h2>
                 <p className="mt-1 text-xs text-zinc-400">
-                  On Vercel serverless production, attach your persistent Node.js worker URL below (or set
-                  <code className="mx-1 text-zinc-200">WHATSAPP_WORKER_URL</code>) so WhatsApp sockets stay live 24/7.
-                  On a standalone Node server, leave blank to use the built-in engine.
+                  Only <code className="text-zinc-200">DATABASE_URL</code> is needed to boot. Encryption keys, signing
+                  secrets, and deployed <code className="text-zinc-200">/worker</code> URLs auto-register through your
+                  database; enter a URL below only if overriding manually.
                 </p>
               </div>
 

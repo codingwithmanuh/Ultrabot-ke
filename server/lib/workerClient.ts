@@ -1,16 +1,16 @@
 import { signWorkerPayload } from './crypto.js';
 import { store } from '../db/store.js';
 
-export type WhatsAppEngineMode = 'built-in' | 'external' | 'worker_required';
+export type WhatsAppEngineMode = 'built-in' | 'external' | 'worker_queue' | 'worker_required';
 
 function isRunningOnVercel(): boolean {
   return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
 }
 
 export async function isWorkerConfigured(): Promise<boolean> {
-  const remoteUrl = await store.getWorkerUrl();
-  if (remoteUrl) return true;
-  return !isRunningOnVercel();
+  if (!isRunningOnVercel()) return true;
+  const [remoteUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
+  return Boolean(remoteUrl || heartbeat.alive);
 }
 
 export async function getWhatsAppEngineMode(): Promise<{
@@ -39,6 +39,15 @@ export async function getWhatsAppEngineMode(): Promise<{
   }
 
   if (isRunningOnVercel()) {
+    const heartbeat = await store.getWorkerHeartbeat();
+    if (heartbeat.alive) {
+      return {
+        ready: true,
+        mode: 'worker_queue',
+        remoteUrl: '',
+        activeSockets: heartbeat.activeSessions,
+      };
+    }
     return {
       ready: false,
       mode: 'worker_required',
@@ -64,9 +73,40 @@ export async function callWorker<T = Record<string, unknown>>(
 
   if (!baseUrl) {
     if (isRunningOnVercel()) {
-      throw new Error(
-        'A persistent WhatsApp worker URL (WHATSAPP_WORKER_URL) is required in Vercel production because serverless functions cannot maintain permanent WhatsApp sockets.'
-      );
+      const heartbeat = await store.getWorkerHeartbeat();
+      if (!heartbeat.alive) {
+        throw new Error(
+          'Start the persistent /worker process with your DATABASE_URL so WhatsApp can stay connected 24/7 (no WHATSAPP_WORKER_URL or extra secrets needed once /worker is running).'
+        );
+      }
+
+      const jobType =
+        path === '/internal/whatsapp/connect'
+          ? 'WA_CONNECT'
+          : path === '/internal/whatsapp/reconnect'
+            ? 'WA_RECONNECT'
+            : path === '/internal/whatsapp/disconnect'
+              ? 'WA_DISCONNECT'
+              : null;
+      if (!jobType) throw new Error('Unknown WhatsApp operation');
+
+      await store.enqueueWorkerJob(jobType, payload);
+
+      if (jobType === 'WA_CONNECT' && payload.userId) {
+        const deadline = Date.now() + 7_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 700));
+          const latest = await store.getOrCreateBotConnection(String(payload.userId));
+          if (latest.qrCode || latest.pairingCode || latest.status === 'connected' || latest.status === 'error') {
+            return {
+              ok: true,
+              qr: latest.qrCode ?? undefined,
+              pairingCode: latest.pairingCode ?? undefined,
+            } as T;
+          }
+        }
+      }
+      return { ok: true } as T;
     }
 
     const { embeddedWhatsAppEngine } = await import('./whatsappEngine.js');

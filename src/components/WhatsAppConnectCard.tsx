@@ -233,7 +233,7 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-700/50 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
             <span>
               {wa.engineMode === 'worker_required'
-                ? 'A persistent WhatsApp worker URL (WHATSAPP_WORKER_URL) must be configured for production linking.'
+                ? 'Start the persistent /worker service with your DATABASE_URL so WhatsApp can stay connected 24/7.'
                 : 'WhatsApp pairing service is unavailable right now. Tap Refresh in a few seconds or reach support.'}
             </span>
             <a

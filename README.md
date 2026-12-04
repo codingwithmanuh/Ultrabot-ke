@@ -1,52 +1,43 @@
 # Ultimate Bot — Smart WhatsApp AI Platform
 
-Multi-tenant WhatsApp AI assistant platform built for **Vercel + PostgreSQL (Neon)** + a **Persistent Node.js WhatsApp Worker**, with Admin-controlled **OpenRouter & Multi-AI** routing, PDF/Code knowledge training, Topic & Music Persona calibration, Lipwa M-Pesa STK checkout, Telegram-style mobile PWA, Android WebView app, and Desktop WebView app.
+Multi-tenant WhatsApp AI assistant platform built for **Vercel + PostgreSQL (Neon)** with **zero-config startup** (only `DATABASE_URL` needed), Admin-controlled **OpenRouter & Multi-AI** routing, PDF/Code knowledge training, Topic & Music Persona calibration, Lipwa M-Pesa STK checkout, Telegram-style mobile PWA, Android WebView app, and Desktop WebView app.
 
 ---
 
-## 1. Environment Variables
+## 1. Zero-Config Environment Variables
 
-### Vercel App (`.env.example`)
-| Variable | Required | Purpose |
-| :--- | :--- | :--- |
-| `DATABASE_URL` | Yes | Neon / PostgreSQL connection string (`POSTGRES_URL` also works). Tables auto-migrate on boot. |
-| `WHATSAPP_WORKER_URL` | Yes (on Vercel) | Public `https://` URL of your persistent `/worker` service (cannot be localhost in production). |
-| `APP_SECRET` | Recommended | Shared secret (32+ chars) used to sign internal worker calls and encrypt credentials at rest. Must match `/worker`. |
-| `APP_URL` | Optional | Your deployed Vercel URL (`https://your-app.vercel.app`) sent to OpenRouter headers. |
+Both the web app and persistent WhatsApp worker need **only 1 environment variable**:
 
-### Persistent WhatsApp Worker (`worker/.env.example`)
-| Variable | Required | Purpose |
-| :--- | :--- | :--- |
-| `DATABASE_URL` | Yes | Must point to the exact same Neon / PostgreSQL database as Vercel. |
-| `APP_SECRET` | Recommended | Must match `APP_SECRET` set in Vercel. |
-| `PORT` | Optional | HTTP listener port (defaults to `4001`; Railway/Render inject `PORT` automatically). |
+```env
+DATABASE_URL=postgresql://...
+```
 
-- OpenRouter, Groq, OpenAI, DeepSeek, and Lipwa M-Pesa keys are configured directly inside the **Admin Dashboard** (sign in with `0746100508`).
+- **Auto-generated secrets:** Encryption keys and internal worker HMAC signing secrets are generated automatically with `crypto.randomBytes(32)` and shared securely through PostgreSQL (`APP_SECRET` / `WHATSAPP_WORKER_SECRET` can still be set to override if desired).
+- **Auto-discovered WhatsApp worker:** On any Node server (`npm start` / `npm run dev`), built-in WhatsApp sockets run directly. On Vercel, deploying `/worker` with just `DATABASE_URL` automatically registers its host URL (Railway/Render/Fly/Koyeb) or coordinates via the PostgreSQL worker queue (`WHATSAPP_WORKER_URL` is optional).
+- **Zero AI/M-Pesa env vars needed:** OpenRouter models and Lipwa M-Pesa credentials are added directly in the **Admin Dashboard** (sign in with `0746100508`).
 
 ---
 
-## 2. Deployment Architecture (Vercel + Persistent Worker)
+## 2. Deployment
 
-Because Vercel serverless functions terminate after responding and cannot hold permanent WhatsApp WebSockets:
-1. **Vercel** serves the React UI and `/api/*` endpoints (`Build Command: npm run build`, `Output Directory: dist`).
-2. **`/worker`** runs persistently on **Railway, Render, Fly.io, or a VPS**, holding Baileys multi-user WhatsApp Web sockets, restoring authenticated sessions on restart, and generating OpenRouter AI replies asynchronously.
+### Web App & API (Vercel)
+1. Push repository to GitHub and import into Vercel (`Build Command: npm run build`, `Output Directory: dist`).
+2. Add `DATABASE_URL` (or link Neon Integration).
+3. Deploy.
 
-### Deploy the Persistent Worker (`/worker`)
+### Persistent WhatsApp Worker (`/worker`)
+Deploy `/worker` on Railway, Render, Fly.io, or a VPS with the same `DATABASE_URL`:
 ```bash
 cd worker
 npm install
 npm run build
 npm start
 ```
-Then set `WHATSAPP_WORKER_URL=https://your-worker-host.example.com` in Vercel (or save it in **Admin Dashboard → Engine Settings**).
-
-### Local Development (Single Persistent Node Process)
-When running locally with `npm run dev` (`tsx server.ts`), the server is already a persistent Node.js process, so if `WHATSAPP_WORKER_URL` is omitted it automatically uses the built-in persistent Baileys engine.
 
 ---
 
 ## 3. Android WebView & Desktop WebView Apps
 
 - **Mobile PWA**: Install directly from Chrome/Safari (`manifest.webmanifest` + service worker + Telegram-style bottom navigation bar).
-- **Android WebView App**: Full Kotlin/Gradle Android project in [`apps/android-webview/`](apps/android-webview/README.md) with DOM storage offline autosave, file upload support, and native WhatsApp link handoff.
-- **Desktop WebView App**: Full Electron wrapper for Windows (`.exe`), macOS (`.dmg`), and Linux (`.AppImage`) in [`apps/desktop-webview/`](apps/desktop-webview/README.md).
+- **Android WebView App**: Kotlin/Gradle Android project in [`apps/android-webview/`](apps/android-webview/README.md).
+- **Desktop WebView App**: Electron wrapper for Windows (`.exe`), macOS (`.dmg`), and Linux (`.AppImage`) in [`apps/desktop-webview/`](apps/desktop-webview/README.md).

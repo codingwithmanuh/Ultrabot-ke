@@ -5,7 +5,14 @@ import { neon } from '@neondatabase/serverless';
 import { drizzle, NeonHttpDatabase } from 'drizzle-orm/neon-http';
 import { and, desc, eq, gt, or, sql as dSql } from 'drizzle-orm';
 import * as schema from './schema.js';
-import { cleanEnv, decryptSecret, encryptSecret, getDatabaseUrl, hashPassword } from '../lib/crypto.js';
+import {
+  cleanEnv,
+  decryptSecret,
+  encryptSecret,
+  getDatabaseUrl,
+  hashPassword,
+  setRuntimeAutoSecrets,
+} from '../lib/crypto.js';
 import { ActiveAiProvider, fetchProviderModels, getEnvAiProviders } from '../lib/aiRouter.js';
 import { DEFAULT_ADMIN_BOT_PROFILE, DEFAULT_CUSTOMER_BOT_PROFILE } from '../lib/botTools.js';
 import { getEnvLipwaCredentials, LipwaCredentials } from '../lib/lipwa.js';
@@ -606,9 +613,97 @@ export const store = {
     } else {
       readLocalDb();
     }
+    await this.ensureAutoSecrets().catch((err) =>
+      console.error('[Ultimate Bot] Auto-secrets init warning:', err)
+    );
     await this.syncEnvAiProviders().catch((err) =>
       console.error('[Ultimate Bot] .env AI sync warning:', err)
     );
+  },
+
+  async ensureAutoSecrets() {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [existing] = await db
+        .select()
+        .from(schema.systemSettings)
+        .where(eq(schema.systemSettings.key, 'app_auto_secrets'))
+        .limit(1);
+
+      let val = existing?.value as { masterSecret?: string; workerSigningSecret?: string } | undefined;
+      if (!val?.masterSecret || !val?.workerSigningSecret) {
+        // Preserve legacy DB-URL derived masterSecret if encrypted records already exist
+        const [hasProviders, hasCreds, hasLipwa] = await Promise.all([
+          db.select({ id: schema.aiProviders.id }).from(schema.aiProviders).limit(1),
+          db
+            .select({ id: schema.botConnections.id })
+            .from(schema.botConnections)
+            .where(dSql`${schema.botConnections.encryptedCreds} IS NOT NULL`)
+            .limit(1),
+          db
+            .select({ key: schema.systemSettings.key })
+            .from(schema.systemSettings)
+            .where(eq(schema.systemSettings.key, 'lipwa_config'))
+            .limit(1),
+        ]);
+        const hasLegacyEncryptedData =
+          hasProviders.length > 0 || hasCreds.length > 0 || hasLipwa.length > 0;
+        const dbUrl = getDatabaseUrl();
+        const masterSecret =
+          val?.masterSecret ||
+          (hasLegacyEncryptedData && dbUrl
+            ? crypto.createHash('sha256').update(`ultimate-bot-master-v1:${dbUrl}`).digest('hex')
+            : crypto.randomBytes(32).toString('hex'));
+        const workerSigningSecret = val?.workerSigningSecret || crypto.randomBytes(32).toString('hex');
+
+        await db
+          .insert(schema.systemSettings)
+          .values({
+            key: 'app_auto_secrets',
+            value: { masterSecret, workerSigningSecret },
+            updatedAt: new Date(),
+          })
+          .onConflictDoNothing({ target: schema.systemSettings.key });
+
+        const [resolved] = await db
+          .select()
+          .from(schema.systemSettings)
+          .where(eq(schema.systemSettings.key, 'app_auto_secrets'))
+          .limit(1);
+        val = (resolved?.value as { masterSecret?: string; workerSigningSecret?: string }) ?? {
+          masterSecret,
+          workerSigningSecret,
+        };
+      }
+
+      if (val?.masterSecret && val?.workerSigningSecret) {
+        setRuntimeAutoSecrets({
+          masterSecret: val.masterSecret,
+          workerSigningSecret: val.workerSigningSecret,
+        });
+      }
+      return;
+    }
+
+    const db = readLocalDb();
+    const existing = db.systemSettings.app_auto_secrets as
+      | { masterSecret?: string; workerSigningSecret?: string }
+      | undefined;
+    if (!existing?.masterSecret || !existing?.workerSigningSecret) {
+      const generated = {
+        masterSecret: existing?.masterSecret || crypto.randomBytes(32).toString('hex'),
+        workerSigningSecret: existing?.workerSigningSecret || crypto.randomBytes(32).toString('hex'),
+      };
+      db.systemSettings.app_auto_secrets = generated;
+      writeLocalDb(db);
+      setRuntimeAutoSecrets(generated);
+    } else {
+      setRuntimeAutoSecrets({
+        masterSecret: existing.masterSecret,
+        workerSigningSecret: existing.workerSigningSecret,
+      });
+    }
   },
 
   async findUserByIdentifier(identifier: string): Promise<UserRecord | null> {
@@ -2100,16 +2195,74 @@ export const store = {
       await ensureNeonTablesAndSeed();
       await getNeon()
         .insert(schema.systemSettings)
-        .values({ key: 'worker_config', value: { url: clean }, updatedAt: new Date() })
+        .values({ key: 'worker_config', value: { url: clean, autoRegistered: false }, updatedAt: new Date() })
         .onConflictDoUpdate({
           target: schema.systemSettings.key,
-          set: { value: { url: clean }, updatedAt: new Date() },
+          set: { value: { url: clean, autoRegistered: false }, updatedAt: new Date() },
         });
       return;
     }
     const db = readLocalDb();
-    db.systemSettings.worker_config = { url: clean };
+    db.systemSettings.worker_config = { url: clean, autoRegistered: false };
     writeLocalDb(db);
+  },
+
+  async getWorkerHeartbeat(): Promise<{ alive: boolean; activeSessions: number; lastSeenAt: string | null }> {
+    const now = Date.now();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.systemSettings)
+        .where(eq(schema.systemSettings.key, 'worker_heartbeat'))
+        .limit(1);
+      const val = row?.value as { lastSeenAt?: string; activeSessions?: number } | undefined;
+      const seenMs = val?.lastSeenAt ? Date.parse(val.lastSeenAt) : 0;
+      const alive = Boolean(seenMs && now - seenMs < 45_000);
+      return {
+        alive,
+        activeSessions: alive ? Number(val?.activeSessions ?? 0) : 0,
+        lastSeenAt: val?.lastSeenAt ?? null,
+      };
+    }
+    const val = readLocalDb().systemSettings.worker_heartbeat as
+      | { lastSeenAt?: string; activeSessions?: number }
+      | undefined;
+    const seenMs = val?.lastSeenAt ? Date.parse(val.lastSeenAt) : 0;
+    const alive = Boolean(seenMs && now - seenMs < 45_000);
+    return {
+      alive,
+      activeSessions: alive ? Number(val?.activeSessions ?? 0) : 0,
+      lastSeenAt: val?.lastSeenAt ?? null,
+    };
+  },
+
+  async enqueueWorkerJob(type: string, payload: Record<string, unknown>): Promise<string> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .insert(schema.workerJobs)
+        .values({ type, payload, status: 'pending', runAfter: new Date() })
+        .returning({ id: schema.workerJobs.id });
+      return row.id;
+    }
+    const db = readLocalDb();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.workerJobs.push({
+      id,
+      type,
+      payload,
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 5,
+      runAfter: now,
+      lockedAt: null,
+      lastError: null,
+      createdAt: now,
+    });
+    writeLocalDb(db);
+    return id;
   },
 
   async updatePlan(

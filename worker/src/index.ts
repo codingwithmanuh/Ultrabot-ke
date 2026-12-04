@@ -2,7 +2,12 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { Pool } from 'pg';
-import { getWorkerDatabaseUrl, getWorkerSigningSecret } from './neon-auth-state.js';
+import {
+  cleanEnv,
+  getWorkerDatabaseUrl,
+  getWorkerSigningSecret,
+  loadOrGenerateWorkerSecrets,
+} from './neon-auth-state.js';
 import { WhatsAppSessionManager } from './session-manager.js';
 import { startJobPoller } from './jobs.js';
 
@@ -12,8 +17,6 @@ if (!dbUrl) {
   process.exit(1);
 }
 
-const workerSigningSecret = getWorkerSigningSecret();
-
 const useSsl = !dbUrl.includes('localhost') && !dbUrl.includes('127.0.0.1');
 const pool = new Pool({
   connectionString: dbUrl,
@@ -22,10 +25,33 @@ const pool = new Pool({
 });
 const manager = new WhatsAppSessionManager(pool);
 
+function detectWorkerPublicUrl(): string {
+  const explicit = cleanEnv('WORKER_PUBLIC_URL');
+  if (explicit) return explicit.replace(/\/$/, '');
+
+  const railwayDomain = cleanEnv('RAILWAY_PUBLIC_DOMAIN');
+  if (railwayDomain) return `https://${railwayDomain.replace(/^https?:\/\//, '')}`.replace(/\/$/, '');
+
+  const railwayStatic = cleanEnv('RAILWAY_STATIC_URL');
+  if (railwayStatic) return `https://${railwayStatic.replace(/^https?:\/\//, '')}`.replace(/\/$/, '');
+
+  const renderUrl = cleanEnv('RENDER_EXTERNAL_URL');
+  if (renderUrl) return renderUrl.replace(/\/$/, '');
+
+  const flyApp = cleanEnv('FLY_APP_NAME');
+  if (flyApp) return `https://${flyApp}.fly.dev`;
+
+  const koyebDomain = cleanEnv('KOYEB_PUBLIC_DOMAIN');
+  if (koyebDomain) return `https://${koyebDomain.replace(/^https?:\/\//, '')}`.replace(/\/$/, '');
+
+  return '';
+}
+
 function verifyHmac(rawBody: string, timestamp: string | undefined, signature: string | undefined): boolean {
   if (!timestamp || !signature) return false;
   const ageMs = Math.abs(Date.now() - Number(timestamp));
   if (!Number.isFinite(ageMs) || ageMs > 60_000) return false;
+  const workerSigningSecret = getWorkerSigningSecret();
   const expected = crypto.createHmac('sha256', workerSigningSecret).update(`${timestamp}.${rawBody}`).digest('hex');
   const a = Buffer.from(expected, 'hex');
   const b = Buffer.from(signature, 'hex');
@@ -134,10 +160,55 @@ const server = http.createServer(async (req, res) => {
 
 const port = Number(process.env.PORT || process.env.WORKER_PORT || 4001);
 let stopPoller: (() => void) | null = null;
+let heartbeatTimer: NodeJS.Timeout | null = null;
+
+async function syncWorkerRegistrationAndHeartbeat() {
+  const publicUrl = detectWorkerPublicUrl();
+  if (publicUrl) {
+    const existing = await pool
+      .query<{ value: { url?: string; autoRegistered?: boolean } }>(
+        `SELECT value FROM system_settings WHERE key = 'worker_config' LIMIT 1`
+      )
+      .catch(() => ({ rows: [] as Array<{ value: { url?: string; autoRegistered?: boolean } }> }));
+    const row = existing.rows[0]?.value;
+    if (!row?.url || row.autoRegistered) {
+      await pool
+        .query(
+          `INSERT INTO system_settings (key, value, updated_at)
+           VALUES ('worker_config', $1::jsonb, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+          [JSON.stringify({ url: publicUrl, autoRegistered: true })]
+        )
+        .catch(() => {});
+    }
+  }
+
+  const writeHeartbeat = async () => {
+    await pool
+      .query(
+        `INSERT INTO system_settings (key, value, updated_at)
+         VALUES ('worker_heartbeat', $1::jsonb, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [
+          JSON.stringify({
+            lastSeenAt: new Date().toISOString(),
+            activeSessions: manager.activeSocketCount(),
+            publicUrl: publicUrl || null,
+          }),
+        ]
+      )
+      .catch(() => {});
+  };
+
+  await writeHeartbeat();
+  heartbeatTimer = setInterval(() => void writeHeartbeat(), 15_000);
+}
 
 async function boot() {
+  await loadOrGenerateWorkerSecrets(pool);
+  await syncWorkerRegistrationAndHeartbeat();
   await manager.restoreActiveSessions();
-  stopPoller = startJobPoller(pool);
+  stopPoller = startJobPoller(pool, manager);
   server.listen(port, '0.0.0.0', () => {
     console.log(`[Ultimate Bot Worker] Listening on port ${port}`);
   });
@@ -145,6 +216,7 @@ async function boot() {
 
 async function shutdown() {
   stopPoller?.();
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
   await manager.shutdownAll();
   await pool.end().catch(() => {});
   server.close(() => process.exit(0));

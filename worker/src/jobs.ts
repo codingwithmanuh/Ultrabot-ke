@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { decryptWorkerSecret } from './neon-auth-state.js';
+import type { WhatsAppSessionManager } from './session-manager.js';
 
 const BASE = 'https://pay.lipwa.app';
 const ORIGIN = 'https://account.lipwa.app';
@@ -73,7 +74,7 @@ async function fetchTransactions(creds: { email: string; password: string }): Pr
   return data.transactions ?? [];
 }
 
-export function startJobPoller(pool: Pool) {
+export function startJobPoller(pool: Pool, manager?: WhatsAppSessionManager) {
   const interval = setInterval(async () => {
     const client = await pool.connect();
     try {
@@ -81,16 +82,7 @@ export function startJobPoller(pool: Pool) {
       const claimed = await client.query<{
         id: string;
         type: string;
-        payload: {
-          paymentId: string;
-          userId: string;
-          planId: string;
-          durationDays: number;
-          phone: string;
-          amountKes: number;
-          pushId: string;
-          startedAtMs: string;
-        };
+        payload: Record<string, unknown>;
       }>(
         `SELECT id, type, payload
          FROM worker_jobs
@@ -112,6 +104,43 @@ export function startJobPoller(pool: Pool) {
       );
       await client.query('COMMIT');
 
+      if ((job.type === 'WA_CONNECT' || job.type === 'WA_RECONNECT') && manager) {
+        try {
+          const userId = String(job.payload.userId || '');
+          const sessionId = String(job.payload.sessionId || '');
+          await manager.startSession({
+            userId,
+            sessionId,
+            method: job.payload.method === 'pairing_code' ? 'pairing_code' : 'qr',
+            phoneNumber: job.payload.phoneNumber ? String(job.payload.phoneNumber) : undefined,
+            freshAuth: job.type === 'WA_CONNECT' ? Boolean(job.payload.freshAuth ?? true) : false,
+            waitForCodeMs: job.type === 'WA_CONNECT' ? 8_000 : 0,
+          });
+          await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+        } catch (err) {
+          await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+            err instanceof Error ? err.message : 'WhatsApp session start failed',
+            job.id,
+          ]);
+        }
+        return;
+      }
+
+      if (job.type === 'WA_DISCONNECT' && manager) {
+        try {
+          const sessionId = String(job.payload.sessionId || '');
+          const userId = job.payload.userId ? String(job.payload.userId) : undefined;
+          await manager.disconnectSession(sessionId, userId);
+          await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+        } catch (err) {
+          await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+            err instanceof Error ? err.message : 'WhatsApp disconnect failed',
+            job.id,
+          ]);
+        }
+        return;
+      }
+
       if (job.type === 'LIPWA_POLL') {
         const creds = await resolveLipwaCreds(pool);
         if (!creds) {
@@ -121,7 +150,16 @@ export function startJobPoller(pool: Pool) {
           return;
         }
 
-        const p = job.payload;
+        const p = job.payload as {
+          paymentId: string;
+          userId: string;
+          planId: string;
+          durationDays: number;
+          phone: string;
+          amountKes: number;
+          pushId: string;
+          startedAtMs: string;
+        };
         const startedAt = Number(p.startedAtMs);
         const deadline = startedAt + 80_000;
         const wantPhone = normPhone(p.phone);
@@ -178,7 +216,7 @@ export function startJobPoller(pool: Pool) {
     } finally {
       client.release();
     }
-  }, 2500);
+  }, 1200);
 
   return () => clearInterval(interval);
 }

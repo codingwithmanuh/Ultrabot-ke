@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 let ephemeralSecret: string | null = null;
+let runtimeAutoMasterSecret: string | null = null;
+let runtimeAutoWorkerSecret: string | null = null;
+
+export function setRuntimeAutoSecrets(secrets: { masterSecret: string; workerSigningSecret: string }) {
+  if (secrets.masterSecret) runtimeAutoMasterSecret = secrets.masterSecret;
+  if (secrets.workerSigningSecret) runtimeAutoWorkerSecret = secrets.workerSigningSecret;
+}
 
 export function cleanEnv(name: string): string {
   const raw = process.env[name];
@@ -28,6 +35,8 @@ export function getMasterSecret(): string {
     cleanEnv('SESSION_SECRET') ||
     cleanEnv('WHATSAPP_WORKER_SECRET');
   if (configured) return configured;
+
+  if (runtimeAutoMasterSecret) return runtimeAutoMasterSecret;
 
   const dbUrl = getDatabaseUrl();
   if (dbUrl) {
@@ -112,7 +121,7 @@ export function sha256Hex(input: string): string {
 }
 
 export function getWorkerSigningSecret(): string {
-  return cleanEnv('WHATSAPP_WORKER_SECRET') || getMasterSecret();
+  return cleanEnv('WHATSAPP_WORKER_SECRET') || runtimeAutoWorkerSecret || getMasterSecret();
 }
 
 export function signWorkerPayload(rawBody: string): { timestamp: string; signature: string } {

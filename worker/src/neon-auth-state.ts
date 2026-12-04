@@ -27,6 +27,54 @@ export function getWorkerDatabaseUrl(): string {
   );
 }
 
+let runtimeAutoMasterSecret: string | null = null;
+let runtimeAutoWorkerSecret: string | null = null;
+
+export async function loadOrGenerateWorkerSecrets(pool: Pool): Promise<void> {
+  const res = await pool.query<{ value: { masterSecret?: string; workerSigningSecret?: string } }>(
+    `SELECT value FROM system_settings WHERE key = 'app_auto_secrets' LIMIT 1`
+  ).catch(() => ({ rows: [] as Array<{ value: { masterSecret?: string; workerSigningSecret?: string } }> }));
+
+  let val = res.rows[0]?.value;
+  if (!val?.masterSecret || !val?.workerSigningSecret) {
+    const [hasProviders, hasCreds, hasLipwa] = await Promise.all([
+      pool.query(`SELECT id FROM ai_providers LIMIT 1`).catch(() => ({ rowCount: 0 })),
+      pool
+        .query(`SELECT id FROM bot_connections WHERE encrypted_creds IS NOT NULL LIMIT 1`)
+        .catch(() => ({ rowCount: 0 })),
+      pool.query(`SELECT key FROM system_settings WHERE key = 'lipwa_config' LIMIT 1`).catch(() => ({ rowCount: 0 })),
+    ]);
+    const hasLegacyEncryptedData =
+      (hasProviders.rowCount ?? 0) > 0 || (hasCreds.rowCount ?? 0) > 0 || (hasLipwa.rowCount ?? 0) > 0;
+    const dbUrl = getWorkerDatabaseUrl();
+    const masterSecret =
+      val?.masterSecret ||
+      (hasLegacyEncryptedData && dbUrl
+        ? crypto.createHash('sha256').update(`ultimate-bot-master-v1:${dbUrl}`).digest('hex')
+        : crypto.randomBytes(32).toString('hex'));
+    const workerSigningSecret = val?.workerSigningSecret || crypto.randomBytes(32).toString('hex');
+
+    await pool
+      .query(
+        `INSERT INTO system_settings (key, value, updated_at)
+         VALUES ('app_auto_secrets', $1::jsonb, NOW())
+         ON CONFLICT (key) DO NOTHING`,
+        [JSON.stringify({ masterSecret, workerSigningSecret })]
+      )
+      .catch(() => {});
+
+    const reread = await pool
+      .query<{ value: { masterSecret?: string; workerSigningSecret?: string } }>(
+        `SELECT value FROM system_settings WHERE key = 'app_auto_secrets' LIMIT 1`
+      )
+      .catch(() => ({ rows: [] as Array<{ value: { masterSecret?: string; workerSigningSecret?: string } }> }));
+    val = reread.rows[0]?.value ?? { masterSecret, workerSigningSecret };
+  }
+
+  if (val?.masterSecret) runtimeAutoMasterSecret = val.masterSecret;
+  if (val?.workerSigningSecret) runtimeAutoWorkerSecret = val.workerSigningSecret;
+}
+
 export function getWorkerMasterSecret(): string {
   const configured =
     cleanEnv('APP_SECRET') ||
@@ -34,6 +82,8 @@ export function getWorkerMasterSecret(): string {
     cleanEnv('WHATSAPP_WORKER_SECRET') ||
     cleanEnv('WHATSAPP_SESSION_ENCRYPTION_KEY');
   if (configured) return configured;
+
+  if (runtimeAutoMasterSecret) return runtimeAutoMasterSecret;
 
   const dbUrl = getWorkerDatabaseUrl();
   if (dbUrl) {
@@ -46,7 +96,7 @@ export function getWorkerMasterSecret(): string {
 }
 
 export function getWorkerSigningSecret(): string {
-  return cleanEnv('WHATSAPP_WORKER_SECRET') || getWorkerMasterSecret();
+  return cleanEnv('WHATSAPP_WORKER_SECRET') || runtimeAutoWorkerSecret || getWorkerMasterSecret();
 }
 
 function getAesKey(): Buffer {
