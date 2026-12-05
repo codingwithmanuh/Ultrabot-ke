@@ -37,14 +37,15 @@
   </head>
   <body>
     <div class="card">
+      <div style="color:#00FF88;font-size:12px;font-weight:700;margin-bottom:8px;">Bots Stay Online 24/7</div>
       <h1>Connection Unavailable</h1>
-      <p>Ultimate Bot could not reach the server. Check your internet connection or URL and retry.</p>
+      <p>Your WhatsApp bots remain connected in the cloud while this desktop app is offline. Check your internet and reconnect to open your dashboard.</p>
       <button onclick="retry()">Retry Connection</button>
     </div>
     <script>
       function retry() {
         const params = new URLSearchParams(location.search);
-        const target = params.get('target') || 'http://localhost:3000';
+        const target = params.get('target') || 'https://ultimatebot.vercel.app';
         location.href = target;
       }
     </script>

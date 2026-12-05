@@ -127,9 +127,10 @@ Bind to `0.0.0.0` on `Number(process.env.PORT || process.env.WORKER_PORT || 4001
 
 | Method & Path | Auth | Request Body | Required Behavior & Response |
 |---|---|---|---|
-| `GET /health` | Public | — | Return `200`: `{ "ok": true, "service": "ultimate-bot-worker", "activeSessions": <number> }` |
-| `POST /internal/whatsapp/connect` | HMAC | `{ userId, sessionId, method: "qr" \| "pairing_code", phoneNumber?, freshAuth?: true }` | Verify `bot_connections.user_id === userId` (`403` on mismatch). Start Baileys socket with `freshAuth` (default `true`), wait up to `8000ms` for QR or pairing code, return `200`: `{ ok: true, qr?, pairingCode? }`. |
-| `POST /internal/whatsapp/reconnect` | HMAC | `{ userId, sessionId, method, phoneNumber?, freshAuth?: false }` | Verify ownership. Reconnect using persisted encrypted auth (`freshAuth: false`, `waitForCodeMs: 0`), return `200`: `{ ok: true }`. |
+| `GET /health` | Public | — | Return `200`: `{ "ok": true, "service": "ultimate-bot-worker", "alwaysOnline": true, "activeSessions": <number> }`. Also self-ping `${publicUrl}/health` every 4 minutes to prevent PaaS idle-sleep. |
+| `POST /internal/whatsapp/connect` | HMAC | `{ userId, sessionId, method: "qr" \| "pairing_code", phoneNumber?, freshAuth?: true }` | Verify `bot_connections.user_id === userId` (`403` on mismatch) and `users.status === 'active'`. Start Baileys socket with `freshAuth` (default `true`), wait up to `8000ms` for QR or pairing code, return `200`: `{ ok: true, qr?, pairingCode? }`. |
+| `POST /internal/whatsapp/reconnect` | HMAC | `{ userId, sessionId, method, phoneNumber?, freshAuth?: false }` | Verify ownership & `users.status === 'active'`. Reconnect using persisted encrypted auth (`freshAuth: false`, `waitForCodeMs: 0`), return `200`: `{ ok: true }`. |
+| `POST /internal/whatsapp/pause` | HMAC | `{ userId?, sessionId, reason? }` | Verify ownership if `userId` present. Used on admin account suspension: stop socket & auto-reconnect WITHOUT wiping `whatsapp_auth_keys` or `encrypted_creds`, set `status = 'disconnected'` and `last_error = reason`, return `200`: `{ ok: true }`. |
 | `POST /internal/whatsapp/send` | HMAC | `{ userId, sessionId, to, text, waMessageId? }` | Verify ownership & active socket (`sock?.user`). Normalize `to` (if no `@`, strip non-digits, replace leading `0` with `254`, append `@s.whatsapp.net`). Send via `sock.sendMessage(targetJid, { text: text.trim() })`. Update `bot_connections.last_activity_at = NOW()`, persist outbound message to `bot_messages`, return `200`: `{ ok: true, waMessageId, remoteJid }`. |
 | `POST /internal/whatsapp/disconnect` | HMAC | `{ userId?, sessionId }` | Verify ownership if `userId` present. Mark manual disconnect, call `sock.logout()` (4s timeout), delete `whatsapp_auth_keys`, clear `encrypted_creds`/codes, set `status = 'disconnected'`, return `200`: `{ ok: true }`. |
 
@@ -161,26 +162,40 @@ Execute each claimed job asynchronously (`void executeWorkerJob(...)`) and set `
 | `WA_CONNECT` | `{ userId, sessionId, method, phoneNumber?, freshAuth? }` | Same as `POST /internal/whatsapp/connect` (`freshAuth ?? true`, `waitForCodeMs: 8000`). |
 | `WA_RECONNECT` | `{ userId, sessionId, method, phoneNumber? }` | Same as `POST /internal/whatsapp/reconnect` (`freshAuth: false`, `waitForCodeMs: 0`). |
 | `WA_DISCONNECT` | `{ userId?, sessionId }` | Same as `POST /internal/whatsapp/disconnect`. |
-| `WA_SEND_MESSAGE` | `{ userId, sessionId, to, text, waMessageId? }` | Same as `POST /internal/whatsapp/send`. Web app polls `worker_jobs.status` for up to 8s and surfaces `last_error` on failure. |
-| `LIPWA_POLL` | `{ paymentId, userId, planId, durationDays, phone, amountKes, pushId, startedAtMs }` | Optional M-Pesa confirmation job: poll `https://pay.lipwa.app/transactions` every 3s for up to 80s using `lipwa_config` (`email`, decrypted `encryptedPassword`), match Credit transaction, mark `payments.status = 'CONFIRMED'` with unique `receipt_number`, activate `subscriptions`, or mark `'TIMEOUT'` after 80s. |
+| `WA_PAUSE` | `{ userId?, sessionId, reason? }` | Same as `POST /internal/whatsapp/pause` (stops socket on admin suspension without deleting saved credentials). |
+| `WA_SEND_MESSAGE` | `{ userId, sessionId, to, text, waMessageId? }` | Same as `POST /internal/whatsapp/send`. Web app polls `worker_jobs.status` for up to 10s and surfaces `last_error` on failure. |
+| `LIPWA_POLL` | `{ paymentId, userId, planId, durationDays, phone, amountKes, pushId, startedAtMs }` | Poll `https://pay.lipwa.app/transactions` every 3s for up to 120s (`-15s` clock-skew grace) using `lipwa_config`. On Credit match: mark `payments.status = 'CONFIRMED'` with unique `receipt_number`, upsert `subscriptions` as `'active'`, and immediately reconnect the user's WhatsApp session if `users.status = 'active'` and `encrypted_creds IS NOT NULL`. |
 
 ---
 
 ## 7. WhatsApp Session Lifecycle & Multi-User Isolation (`bot_connections` + `whatsapp_auth_keys`)
 
-1. **Ownership Isolation:** Every user has one `session_id` in `bot_connections`. Never allow user A's request to touch user B's `session_id` (`SELECT user_id FROM bot_connections WHERE session_id = $1`).
-2. **Startup Restore:** On boot, query:
+1. **Ownership & Suspension Isolation:** Every user has one `session_id` in `bot_connections`. Never allow user A's request to touch user B's `session_id`, and never start or restore sessions when `users.status !== 'active'`.
+2. **Startup Restore:** On boot, query active users with persisted credentials:
    ```sql
-   SELECT user_id, session_id, phone_number, connection_method
-   FROM bot_connections
-   WHERE status IN ('connected', 'reconnecting') AND encrypted_creds IS NOT NULL;
+   SELECT bc.user_id, bc.session_id, bc.phone_number, bc.connection_method
+   FROM bot_connections bc
+   INNER JOIN users u ON u.id = bc.user_id
+   WHERE u.status = 'active'
+     AND bc.encrypted_creds IS NOT NULL
+     AND (
+       bc.status IN ('connected', 'reconnecting')
+       OR (
+         bc.status = 'error'
+         AND COALESCE(bc.last_error, '') NOT ILIKE '%logged out%'
+         AND COALESCE(bc.last_error, '') NOT ILIKE '%invalid%'
+         AND COALESCE(bc.last_error, '') NOT ILIKE '%replaced%'
+         AND COALESCE(bc.last_error, '') NOT ILIKE '%rejected%'
+         AND COALESCE(bc.last_error, '') NOT ILIKE '%suspended%'
+       )
+     );
    ```
    Call `startSession({ ..., freshAuth: false, waitForCodeMs: 0 })` staggered by `250ms`.
 3. **Baileys Socket Setup:**
    - `fetchLatestBaileysVersion()`
    - `browser: Browsers.ubuntu('Chrome')`
    - `makeCacheableSignalKeyStore(state.keys, logger)`
-   - `markOnlineOnConnect: false`, `syncFullHistory: false`
+   - `markOnlineOnConnect: true`, `syncFullHistory: false`
 4. **`creds.update`:** Immediately encrypt `state.creds` and update `bot_connections.encrypted_creds`.
 5. **`connection.update` State Transitions:**
    - **Initializing:** `status = 'initializing'` while socket opens.
@@ -189,20 +204,18 @@ Execute each claimed job asynchronously (`void executeWorkerJob(...)`) and set `
    - **Pairing Code (`method = 'pairing_code'`, `!state.creds.registered`, `qr` received, once per socket):**
      Call `await sock.requestPairingCode(digits)`, set `status = 'waiting_pairing_code'`, `pairing_code = code`, `pairing_code_expires_at = NOW() + 180s`.
    - **Connected (`connection === 'open'`):**
-     Reset reconnect attempts, extract phone from `sock.user.id.split(':')[0].split('@')[0]`, store `metadata = metadata || { accountName: sock.user?.name, accountJid: sock.user?.id }`, set `status = 'connected'`, clear QR/pairing fields, set `first_connected_at = COALESCE(first_connected_at, NOW())`, `last_connected_at = NOW()`, `last_activity_at = NOW()`.
-     Also activate free 48h trial if eligible:
-     ```sql
-     UPDATE subscriptions
-     SET status = 'trialing', trial_started_at = NOW(), trial_ends_at = NOW() + interval '48 hours', updated_at = NOW()
-     WHERE user_id = $1 AND status = 'pending_trial' AND trial_started_at IS NULL;
-     ```
+     Reset reconnect attempts, send initial `sendPresenceUpdate('available')`, extract phone from `sock.user.id.split(':')[0].split('@')[0]`, store `metadata = metadata || { accountName: sock.user?.name, accountJid: sock.user?.id }`, set `status = 'connected'`, clear QR/pairing fields, set `first_connected_at = COALESCE(first_connected_at, NOW())`, `last_connected_at = NOW()`, `last_activity_at = NOW()`.
+     Upgrade any legacy `pending_trial` row to active Free Plan automatically (`subscriptions` on signup already starts active on `free-starter`).
    - **Close Reasons (`connection === 'close'`):**
      - `DisconnectReason.loggedOut (401)` → clear auth keys/creds, `status = 'disconnected'`, descriptive `last_error`.
-     - `badSession` or `multideviceMismatch` → clear auth keys/creds, `status = 'error'`.
+     - `badSession` (retry up to 3 strikes if registered before wiping) or `multideviceMismatch` → clear auth keys/creds, `status = 'error'`.
      - `connectionReplaced (440)` → close local socket WITHOUT wiping DB creds, set `status = 'error'` (*"Session replaced by another WhatsApp connection..."*).
      - Unregistered QR timeout (`!state.creds.registered && (timedOut || /qr refs/i)`) → close local socket, clear QR/pairing codes, set `status = 'error'`.
      - `restartRequired (515)` → set `status = 'reconnecting'` and reconnect in `500ms` without incrementing retry count.
-     - Other transient disconnects → fast exponential backoff (`3s, 6s, 12s, 24s, 30s`) then steady `60s` persistent retries while staying in `status = 'reconnecting'` so bots never permanently drop offline. Run a 45s watchdog loop to restore any missing `connected`/`reconnecting` sockets and refresh presence keepalive.
+     - Other transient disconnects → fast exponential backoff (`3s, 6s, 12s, 24s, 30s`) then steady `60s` persistent retries while staying in `status = 'reconnecting'` so bots never permanently drop offline.
+6. **30s Always-Online Zombie-Socket Watchdog + Process Keepalive:**
+   - Every **30 seconds**, check active-user sessions (`connected`, `reconnecting`, or recoverable `error`): restore missing sockets, recycle stuck handshakes (`!sock.user` for `>75s`), and send `sock.sendPresenceUpdate('available')` every **2 minutes** (8s timeout) — restarting the socket immediately if the ping fails.
+   - Ping `${WORKER_PUBLIC_URL}/health` every **4 minutes** (and expose `GET /api/keepalive` on the Vercel web app) and catch `unhandledRejection` / `uncaughtException` as non-fatal logs so the worker stays alive 24/7.
 
 ---
 
@@ -240,7 +253,7 @@ Process incoming messages asynchronously per `${sessionId}::${remoteJid}` queue 
 Load `bot_personalities WHERE user_id = $1`:
 - Abort reply (keep inbound saved) if `!cfg || !cfg.auto_reply_enabled || cfg.emergency_stop`.
 - Abort if `remoteJid.endsWith('@g.us') && !cfg.enable_group_replies`.
-- Check `subscriptions WHERE user_id = $1`: allow reply only if `user.role === 'admin'`, OR `(status === 'trialing' && trial_ends_at > NOW())`, OR `(status === 'active' && current_period_end > NOW())`.
+- Check `subscriptions WHERE user_id = $1`: allow reply if `user.role === 'admin'`, OR `status IN ('free', 'pending_trial')`, OR `(status === 'trialing' && trial_ends_at > NOW())`, OR `(status === 'active' && (current_period_end IS NULL OR current_period_end > NOW()))`.
 - For unsupported media in 1:1 chats, send a polite text guidance note and record it in `bot_messages` (`direction = 'outbound'`).
 
 ### Step 5: Built-In Commands, Knowledge & Grounded Tools

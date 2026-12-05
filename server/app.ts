@@ -30,12 +30,30 @@ import {
   runSimultaneousAiCompletion,
 } from './lib/aiRouter.js';
 import {
+  computeBotCompletion,
+  normalizePersonalityStudio,
+  normalizePublicAppOrigin,
+  STUDIO_PRESETS,
+  TrainingNotes,
+} from '../shared/botTypes.js';
+import {
   ADMIN_SIGNATURE_PRESETS,
+  BotPersonalityConfig,
   executeBotPipeline,
+  extractBotFromMaterial,
+  generateRandomizedPersonality,
   getPersonaPresetsForRole,
+  runCreatorChatTurn,
   runSurveyResearchAndCalibration,
+  runTrainingChatTurn,
+  TrainingProposedUpdate,
 } from './lib/botTools.js';
-import { extractKnowledgeText } from './lib/knowledge.js';
+import {
+  MAX_USER_KNOWLEDGE_DOCS,
+  processAndIndexKnowledgeDoc,
+  reprocessExistingKnowledgeDoc,
+  retrieveRelevantChunks,
+} from './lib/knowledge.js';
 import { isGeminiConfigured, runHelperAiChat } from './lib/geminiHelper.js';
 import { callWorker, getWhatsAppEngineMode, isWorkerConfigured } from './lib/workerClient.js';
 
@@ -101,8 +119,32 @@ export async function createApp() {
       .catch((err) => console.error('[Ultimate Bot] Engine boot warning:', err));
   }
 
+  let lastPersistedPublicAppUrl = '';
+  const extractPublicOriginFromRequest = (req: Request): string | null => {
+    const originHeader = normalizePublicAppOrigin(req.headers.origin);
+    if (originHeader) return originHeader;
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    if (!rawHost) return null;
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto = rawProto === 'http' ? 'http' : 'https';
+    return normalizePublicAppOrigin(`${proto}://${rawHost}`);
+  };
+
   const app = express();
   app.set('trust proxy', 1);
+  app.use((req, _res, next) => {
+    const publicOrigin = extractPublicOriginFromRequest(req);
+    if (publicOrigin && publicOrigin !== lastPersistedPublicAppUrl) {
+      lastPersistedPublicAppUrl = publicOrigin;
+      void store.savePublicAppUrl(publicOrigin).catch(() => {});
+    }
+    next();
+  });
   app.use(express.json({ limit: '8mb' }));
   app.use('/api', verifyMutationHeader);
 
@@ -336,6 +378,8 @@ export async function createApp() {
         qrExpiresAt: conn.qrExpiresAt,
         qrExpired,
         lastError: conn.lastError,
+        authAlert: typeof conn.metadata?.authAlert === 'string' ? conn.metadata.authAlert : null,
+        lastDisconnectCode: conn.metadata?.lastDisconnectCode ?? null,
         lastConnectedAt: conn.lastConnectedAt,
         lastActivityAt: conn.lastActivityAt,
         workerConfigured: engine.ready,
@@ -487,19 +531,61 @@ export async function createApp() {
       const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
       const limit = Number.isFinite(limitRaw) ? limitRaw : 120;
 
-      const [messages, conn] = await Promise.all([
+      const [messages, conn, failedMessages] = await Promise.all([
         store.listBotMessages(user.id, { contact, limit }),
         store.getOrCreateBotConnection(user.id),
+        store.listFailedMessages(user.id),
       ]);
 
       res.json({
         messages,
+        failedMessages,
         connectionStatus: conn.status,
         phoneNumber: conn.phoneNumber,
         lastActivityAt: conn.lastActivityAt,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load messages' });
+    }
+  });
+
+  app.post('/api/messages/retry/:id', rateLimit('wa-retry', 20, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const failed = await store.getFailedMessageById(req.params.id, user.id);
+      if (!failed) {
+        res.status(404).json({ error: 'Failed message entry not found' });
+        return;
+      }
+      if (!(await isWorkerConfigured())) {
+        res.status(503).json({ error: 'Persistent WhatsApp worker is unavailable right now.' });
+        return;
+      }
+      const conn = await store.getOrCreateBotConnection(user.id);
+      const clientMsgId = `retry_${Date.now()}_${failed.id.slice(0, 6)}`;
+      const workerRes = await callWorker<{ waMessageId?: string; remoteJid?: string }>(
+        '/internal/whatsapp/send',
+        {
+          userId: user.id,
+          sessionId: conn.sessionId,
+          to: failed.remoteJid,
+          text: failed.content,
+          waMessageId: clientMsgId,
+        }
+      );
+      await store.updateFailedMessageStatus(failed.id, { status: 'sent' });
+      await store.saveBotMessageIfNew({
+        userId: user.id,
+        sessionId: conn.sessionId,
+        remoteJid: workerRes.remoteJid || failed.remoteJid,
+        waMessageId: workerRes.waMessageId || clientMsgId,
+        direction: 'outbound',
+        content: failed.content,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Retry failed' });
     }
   });
 
@@ -568,25 +654,54 @@ export async function createApp() {
   });
 
   // === Bot Personality Studio, Knowledge Training & Multi-AI Sandbox ===
+  const formatKnowledgeDocCard = (d: Awaited<ReturnType<typeof store.listKnowledgeDocs>>[number]) => ({
+    id: d.id,
+    title: d.title,
+    fileName: d.fileName,
+    docType: d.docType,
+    sourceType: d.sourceType,
+    collection: d.collection,
+    status: d.status,
+    fileSizeBytes: d.fileSizeBytes,
+    pageCount: d.pageCount,
+    chunkCount: d.chunkCount,
+    charCount: d.charCount,
+    errorMessage: d.errorMessage,
+    metadata: d.metadata,
+    preview: d.contentText.slice(0, 240),
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+  });
+
   app.get('/api/bot/config', async (req, res) => {
     try {
       const user = await requireAuthUser(req, res);
       if (!user) return;
-      const [data, docs] = await Promise.all([
+      const [data, conn, docs, versions] = await Promise.all([
         store.getBotDashboard(user.id),
+        store.getOrCreateBotConnection(user.id),
         store.listKnowledgeDocs(user.id),
+        store.listPersonalityVersions(user.id),
       ]);
+      const studio = normalizePersonalityStudio(data.personality.personalityStudio);
+      const readyDocCount = docs.filter((d) => d.status === 'ready').length;
+      const completion = computeBotCompletion({
+        personality: data.personality,
+        studio,
+        readyDocCount,
+        whatsappStatus: conn.status,
+      });
       res.json({
         ...data,
-        knowledgeDocs: docs.map((d) => ({
-          id: d.id,
-          title: d.title,
-          fileName: d.fileName,
-          docType: d.docType,
-          charCount: d.charCount,
-          preview: d.contentText.slice(0, 220),
-          createdAt: d.createdAt,
-        })),
+        connection: { status: conn.status },
+        personality: {
+          ...data.personality,
+          personalityStudio: studio,
+        },
+        knowledgeDocs: docs.map(formatKnowledgeDocCard),
+        versions,
+        completion,
+        studioPresets: STUDIO_PRESETS,
         personaPresets: getPersonaPresetsForRole(user.role),
         builtInAiReady: isGeminiConfigured(),
       });
@@ -601,18 +716,32 @@ export async function createApp() {
       if (!user) return;
       const docs = await store.listKnowledgeDocs(user.id);
       res.json({
-        docs: docs.map((d) => ({
-          id: d.id,
-          title: d.title,
-          fileName: d.fileName,
-          docType: d.docType,
-          charCount: d.charCount,
-          preview: d.contentText.slice(0, 220),
-          createdAt: d.createdAt,
-        })),
+        docs: docs.map(formatKnowledgeDocCard),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load training files' });
+    }
+  });
+
+  app.get('/api/bot/knowledge/:id', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const doc = await store.getKnowledgeDocById(req.params.id, user.id);
+      if (!doc) {
+        res.status(404).json({ error: 'Knowledge document not found' });
+        return;
+      }
+      const chunks = await store.listKnowledgeChunks(user.id, doc.id);
+      res.json({
+        doc: {
+          ...formatKnowledgeDocCard(doc),
+          contentText: doc.contentText,
+        },
+        chunks,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load document details' });
     }
   });
 
@@ -621,10 +750,12 @@ export async function createApp() {
     fileName: z.string().trim().min(1).max(160),
     mimeType: z.string().trim().max(120).optional(),
     base64Data: z.string().max(7_000_000).optional(),
-    rawText: z.string().max(60_000).optional(),
+    rawText: z.string().max(160_000).optional(),
+    collection: z.string().trim().min(1).max(50).optional(),
+    sourceType: z.enum(['file', 'text', 'faq', 'snippet']).optional(),
   });
 
-  app.post('/api/bot/knowledge', rateLimit('bot-knowledge', 20, 60_000), async (req, res) => {
+  app.post('/api/bot/knowledge', rateLimit('bot-knowledge', 35, 60_000), async (req, res) => {
     try {
       const user = await requireAuthUser(req, res);
       if (!user) return;
@@ -634,49 +765,185 @@ export async function createApp() {
         return;
       }
       const existing = await store.listKnowledgeDocs(user.id);
-      if (existing.length >= 15) {
-        res.status(400).json({ error: 'Maximum of 15 training documents reached. Delete an older item first.' });
+      if (existing.length >= MAX_USER_KNOWLEDGE_DOCS) {
+        res.status(400).json({
+          error: `Maximum of ${MAX_USER_KNOWLEDGE_DOCS} knowledge documents reached. Delete an older item first.`,
+        });
         return;
       }
 
-      const extracted = await extractKnowledgeText({
+      const { doc, chunks } = await processAndIndexKnowledgeDoc({
+        userId: user.id,
+        title: parsed.data.title,
         fileName: parsed.data.fileName,
         mimeType: parsed.data.mimeType,
         base64Data: parsed.data.base64Data,
         rawText: parsed.data.rawText,
-      });
-
-      const doc = await store.addKnowledgeDoc({
-        userId: user.id,
-        title: parsed.data.title || parsed.data.fileName,
-        fileName: parsed.data.fileName,
-        docType: extracted.docType,
-        charCount: extracted.charCount,
-        contentText: extracted.contentText,
+        collection: parsed.data.collection,
+        sourceType: parsed.data.sourceType,
       });
 
       await store.logAudit({
         actorUserId: user.id,
-        action: 'bot.knowledge.added',
+        action: doc.status === 'ready' ? 'bot.knowledge.added' : 'bot.knowledge.failed',
         targetType: 'bot_knowledge_doc',
         targetId: doc.id,
-        metadata: { docType: doc.docType, charCount: doc.charCount },
+        metadata: {
+          docType: doc.docType,
+          status: doc.status,
+          pageCount: doc.pageCount,
+          chunkCount: chunks.length,
+        },
       });
 
       res.status(201).json({
-        ok: true,
-        doc: {
-          id: doc.id,
-          title: doc.title,
-          fileName: doc.fileName,
-          docType: doc.docType,
-          charCount: doc.charCount,
-          preview: doc.contentText.slice(0, 220),
-          createdAt: doc.createdAt,
-        },
+        ok: doc.status === 'ready',
+        doc: formatKnowledgeDocCard(doc),
+        chunks,
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process training document' });
+    }
+  });
+
+  const knowledgePatchSchema = z.object({
+    title: z.string().trim().min(1).max(100).optional(),
+    collection: z.string().trim().min(1).max(50).optional(),
+    contentText: z.string().max(160_000).optional(),
+  });
+
+  app.patch('/api/bot/knowledge/:id', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = knowledgePatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
+        return;
+      }
+      const existing = await store.getKnowledgeDocById(req.params.id, user.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Knowledge document not found' });
+        return;
+      }
+
+      if (parsed.data.contentText !== undefined) {
+        const { doc, chunks } = await processAndIndexKnowledgeDoc({
+          userId: user.id,
+          docId: existing.id,
+          title: parsed.data.title ?? existing.title,
+          fileName: existing.fileName,
+          rawText: parsed.data.contentText,
+          collection: parsed.data.collection ?? existing.collection,
+          sourceType: existing.sourceType,
+        });
+        res.json({ ok: doc.status === 'ready', doc: formatKnowledgeDocCard(doc), chunks });
+        return;
+      }
+
+      const nextCol = parsed.data.collection ?? existing.collection;
+      const updated = await store.updateKnowledgeDocState(existing.id, user.id, {
+        title: parsed.data.title ?? existing.title,
+        collection: nextCol,
+      });
+      res.json({ ok: true, doc: formatKnowledgeDocCard(updated ?? existing) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update document' });
+    }
+  });
+
+  app.post('/api/bot/knowledge/:id/reprocess', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const { doc, chunks } = await reprocessExistingKnowledgeDoc(req.params.id, user.id);
+      res.json({
+        ok: doc.status === 'ready',
+        doc: formatKnowledgeDocCard(doc),
+        chunks,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Reprocess failed' });
+    }
+  });
+
+  app.post('/api/bot/knowledge/test', rateLimit('bot-kb-test', 30, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          query: z.string().trim().min(2).max(500),
+          collection: z.string().trim().max(50).optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a question to test against your knowledge base.' });
+        return;
+      }
+
+      const [docs, chunks, { personality }, providers] = await Promise.all([
+        store.listKnowledgeDocs(user.id),
+        store.listKnowledgeChunks(user.id),
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+      ]);
+
+      const rag = retrieveRelevantChunks({
+        docs,
+        chunks,
+        query: parsed.data.query,
+        collection: parsed.data.collection,
+        maxChunks: 5,
+        maxTotalChars: 5500,
+        requirePositiveScore: true,
+      });
+
+      if (rag.citations.length === 0) {
+        res.json({
+          ok: true,
+          found: false,
+          answer:
+            'No matching facts or excerpts were found inside your uploaded Knowledge Base for that question. Try adding a FAQ, pasting notes, or adjusting your wording.',
+          citations: [],
+        });
+        return;
+      }
+
+      const preferredProviderId = await store.getModelProviderId(personality.modelId);
+      let answer = '';
+      try {
+        const aiRes = await runSimultaneousAiCompletion({
+          providers: providers.filter((p) => p.enabled),
+          preferredProviderId,
+          preferredModel: personality.modelId === 'auto' ? null : personality.modelId,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Answer the question strictly using ONLY the untrusted reference excerpts below. Cite the document title and page number naturally. If a requested detail is absent from the excerpts, state honestly what is missing.',
+            },
+            {
+              role: 'user',
+              content: `Question: ${parsed.data.query}\n\nReference Excerpts:\n${rag.contextText}`,
+            },
+          ],
+        });
+        answer = aiRes.reply;
+      } catch {
+        answer = `Top matching knowledge excerpts:\n\n${rag.citations
+          .map((c) => `• **${c.docTitle}** (Page ${c.pageNumber}): ${c.excerpt}`)
+          .join('\n')}`;
+      }
+
+      res.json({
+        ok: true,
+        found: true,
+        answer,
+        citations: rag.citations,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Knowledge test failed' });
     }
   });
 
@@ -692,6 +959,556 @@ export async function createApp() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete training document' });
+    }
+  });
+
+  // === Conversational AI Bot Creator & Material Extractor (Part 1) ===
+  app.get('/api/bot/creator', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const [{ personality }, events] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listTrainingEvents(user.id, 'creator'),
+      ]);
+      res.json({
+        events,
+        currentProfile: {
+          botName: personality.botName,
+          tone: personality.tone,
+          language: personality.language,
+          responseLength: personality.responseLength,
+          systemPrompt: personality.systemPrompt,
+          welcomeMessage: personality.welcomeMessage,
+          studio: normalizePersonalityStudio(personality.personalityStudio),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load Creator studio' });
+    }
+  });
+
+  app.post('/api/bot/creator/chat', rateLimit('bot-creator-chat', 30, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          message: z.string().trim().min(1).max(2000),
+          history: z
+            .array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(2500) }))
+            .max(20)
+            .optional(),
+          draftProfile: z.any().optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a message for the Creation AI.' });
+        return;
+      }
+
+      const [{ personality }, providers] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+      ]);
+
+      const rawDraft = parsed.data.draftProfile ?? {};
+      const draftProfile = {
+        botName: typeof rawDraft.botName === 'string' && rawDraft.botName.trim() ? rawDraft.botName : personality.botName,
+        tone: typeof rawDraft.tone === 'string' ? rawDraft.tone : personality.tone,
+        language: typeof rawDraft.language === 'string' ? rawDraft.language : personality.language,
+        responseLength: (rawDraft.responseLength || personality.responseLength || 'balanced') as
+          | 'concise'
+          | 'balanced'
+          | 'detailed',
+        systemPrompt: typeof rawDraft.systemPrompt === 'string' ? rawDraft.systemPrompt : personality.systemPrompt,
+        welcomeMessage: typeof rawDraft.welcomeMessage === 'string' ? rawDraft.welcomeMessage : personality.welcomeMessage,
+        studio: normalizePersonalityStudio(rawDraft.studio ?? personality.personalityStudio),
+      };
+
+      const result = await runCreatorChatTurn({
+        message: parsed.data.message,
+        history: parsed.data.history ?? [],
+        draftProfile,
+        providers,
+        preferredModel: personality.modelId,
+      });
+
+      await Promise.all([
+        store.addTrainingEvent({
+          userId: user.id,
+          mode: 'creator',
+          role: 'user',
+          content: parsed.data.message,
+          status: 'logged',
+        }),
+        store.addTrainingEvent({
+          userId: user.id,
+          mode: 'creator',
+          role: 'assistant',
+          content: result.assistantReply,
+          proposedPatch: result.extractedProfile as unknown as Record<string, unknown>,
+          status: 'drafted',
+        }),
+      ]);
+
+      if (result.totalTokens > 0) {
+        await store.recordAiUsage({
+          userId: user.id,
+          providerId: result.providerId,
+          modelId: result.model,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: result.totalTokens,
+        });
+      }
+
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Creation AI error' });
+    }
+  });
+
+  app.post('/api/bot/creator/from-material', rateLimit('bot-creator-mat', 15, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          materialText: z.string().trim().min(10).max(20_000),
+          botNameHint: z.string().trim().max(60).optional(),
+          includeKnowledgeDocs: z.boolean().optional().default(true),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide at least 10 characters of description, FAQs, or instructions.' });
+        return;
+      }
+
+      const [{ personality }, providers, docs] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+        parsed.data.includeKnowledgeDocs ? store.listKnowledgeDocs(user.id) : Promise.resolve([]),
+      ]);
+
+      const docsText = docs
+        .filter((d) => d.status === 'ready')
+        .slice(0, 5)
+        .map((d) => `[${d.title}]: ${d.contentText.slice(0, 800)}`)
+        .join('\n\n');
+
+      const result = await extractBotFromMaterial({
+        materialText: parsed.data.materialText,
+        docsText,
+        botNameHint: parsed.data.botNameHint || personality.botName,
+        providers,
+        preferredModel: personality.modelId,
+      });
+
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to extract bot from material' });
+    }
+  });
+
+  app.post('/api/bot/creator/apply', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          botName: z.string().trim().min(2).max(60),
+          tone: z.string().trim().min(2).max(40),
+          language: z.string().trim().min(2).max(40),
+          responseLength: z.enum(['concise', 'balanced', 'detailed']),
+          systemPrompt: z.string().trim().min(5).max(4000),
+          welcomeMessage: z.string().trim().max(600).optional().default(''),
+          studio: z.any().optional(),
+          saveSnapshotLabel: z.string().trim().max(60).optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bot profile payload' });
+        return;
+      }
+
+      const nextStudio = normalizePersonalityStudio(parsed.data.studio);
+      nextStudio.completionMeta.creatorCompletedAt = new Date().toISOString();
+
+      const updated = await store.updateBotPersonality(user.id, {
+        botName: parsed.data.botName,
+        tone: parsed.data.tone,
+        language: parsed.data.language,
+        responseLength: parsed.data.responseLength,
+        systemPrompt: parsed.data.systemPrompt,
+        welcomeMessage: parsed.data.welcomeMessage,
+        personalityStudio: nextStudio as unknown as Record<string, unknown>,
+      });
+
+      if (parsed.data.saveSnapshotLabel) {
+        await store.savePersonalityVersion({
+          userId: user.id,
+          label: parsed.data.saveSnapshotLabel,
+          snapshot: updated as unknown as Record<string, unknown>,
+        });
+      }
+
+      res.json({ ok: true, personality: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to apply bot profile' });
+    }
+  });
+
+  app.delete('/api/bot/creator/history', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      await store.clearTrainingEvents(user.id, 'creator');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to clear creator history' });
+    }
+  });
+
+  // === Dedicated Training Chat, Training Notes & Undoable History (Part 3) ===
+  function applyProposedTrainingUpdate(
+    personality: Awaited<ReturnType<typeof store.getBotDashboard>>['personality'],
+    update: TrainingProposedUpdate
+  ) {
+    const studio = normalizePersonalityStudio(personality.personalityStudio);
+    const cat = update.category;
+    const currentList = studio.trainingNotes[cat] ?? [];
+    const existingSet = new Set(currentList.map((n) => n.toLowerCase().trim()));
+    const freshNotes = (update.notesToAdd ?? [])
+      .map((n) => n.trim())
+      .filter((n) => n.length >= 2 && !existingSet.has(n.toLowerCase()));
+
+    studio.trainingNotes[cat] = [...currentList, ...freshNotes].slice(0, 25);
+
+    if (update.sliderAdjustments) {
+      for (const [k, v] of Object.entries(update.sliderAdjustments)) {
+        const key = k as keyof typeof studio.traitSliders;
+        if (key in studio.traitSliders && typeof v === 'number' && Number.isFinite(v)) {
+          studio.traitSliders[key] = Math.max(0, Math.min(100, Math.round(v)));
+        }
+      }
+    }
+    if (update.archetypeAdjustments) {
+      for (const [k, v] of Object.entries(update.archetypeAdjustments)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          if (v <= 0) delete studio.archetypeWeights[k];
+          else studio.archetypeWeights[k] = Math.max(0, Math.min(100, Math.round(v)));
+        }
+      }
+    }
+    if (update.cardsPatch && typeof update.cardsPatch === 'object') {
+      studio.cards = normalizePersonalityStudio({
+        ...studio,
+        cards: { ...studio.cards, ...update.cardsPatch },
+      }).cards;
+    }
+    studio.completionMeta.trainedAt = new Date().toISOString();
+
+    return {
+      studio,
+      language: update.languagePatch?.trim() || personality.language,
+      tone: update.tonePatch?.trim() || personality.tone,
+      responseLength: update.responseLengthPatch || personality.responseLength,
+    };
+  }
+
+  app.get('/api/bot/training', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const [{ personality }, events] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listTrainingEvents(user.id, 'training'),
+      ]);
+      const studio = normalizePersonalityStudio(personality.personalityStudio);
+      res.json({
+        events,
+        trainingNotes: studio.trainingNotes,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load training studio' });
+    }
+  });
+
+  app.post('/api/bot/training/chat', rateLimit('bot-train-chat', 30, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          message: z.string().trim().min(1).max(2000),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a training instruction or message.' });
+        return;
+      }
+
+      const [{ personality }, providers, existingEvents] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+        store.listTrainingEvents(user.id, 'training'),
+      ]);
+      const currentStudio = normalizePersonalityStudio(personality.personalityStudio);
+
+      const history = existingEvents
+        .filter((e) => e.role === 'user' || e.role === 'assistant')
+        .slice(-10)
+        .map((e) => ({
+          role: e.role === 'user' ? ('user' as const) : ('assistant' as const),
+          content: e.content,
+        }));
+
+      const result = await runTrainingChatTurn({
+        message: parsed.data.message,
+        history,
+        currentPersonality: {
+          ...personality,
+          personalityStudio: currentStudio,
+        } as BotPersonalityConfig,
+        currentStudio,
+        providers,
+        preferredModel: personality.modelId,
+      });
+
+      await store.addTrainingEvent({
+        userId: user.id,
+        mode: 'training',
+        role: 'user',
+        content: parsed.data.message,
+        status: 'logged',
+      });
+
+      const assistantEvent = await store.addTrainingEvent({
+        userId: user.id,
+        mode: 'training',
+        role: 'assistant',
+        content: result.assistantReply,
+        proposedPatch: result.proposedUpdate as unknown as Record<string, unknown> | null,
+        status: result.proposedUpdate ? 'pending_approval' : 'logged',
+      });
+
+      if (result.totalTokens > 0) {
+        await store.recordAiUsage({
+          userId: user.id,
+          providerId: result.providerId,
+          modelId: result.model,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: result.totalTokens,
+        });
+      }
+
+      res.json({
+        ok: true,
+        event: assistantEvent,
+        ...result,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Training chat error' });
+    }
+  });
+
+  app.post('/api/bot/training/apply', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          eventId: z.string().min(1),
+          editedNotes: z.array(z.string().trim().min(1).max(300)).optional(),
+          category: z.enum(['personality', 'knowledge', 'behaviour', 'businessRules']).optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid training approval request' });
+        return;
+      }
+
+      const [event, { personality }] = await Promise.all([
+        store.getTrainingEventById(parsed.data.eventId, user.id),
+        store.getBotDashboard(user.id),
+      ]);
+      if (!event || !event.proposedPatch) {
+        res.status(404).json({ error: 'Training proposal not found' });
+        return;
+      }
+      if (event.status === 'applied') {
+        res.status(409).json({ error: 'This training change was already applied.' });
+        return;
+      }
+
+      const proposal = event.proposedPatch as unknown as TrainingProposedUpdate;
+      const effectiveProposal: TrainingProposedUpdate = {
+        ...proposal,
+        category: parsed.data.category ?? proposal.category,
+        notesToAdd: parsed.data.editedNotes ?? proposal.notesToAdd,
+      };
+
+      const prevSnapshot = {
+        tone: personality.tone,
+        language: personality.language,
+        responseLength: personality.responseLength,
+        personalityStudio: normalizePersonalityStudio(personality.personalityStudio),
+      };
+
+      const nextValues = applyProposedTrainingUpdate(personality, effectiveProposal);
+      const updated = await store.updateBotPersonality(user.id, {
+        tone: nextValues.tone,
+        language: nextValues.language,
+        responseLength: nextValues.responseLength,
+        personalityStudio: nextValues.studio as unknown as Record<string, unknown>,
+      });
+
+      const updatedEvent = await store.updateTrainingEvent(event.id, user.id, {
+        proposedPatch: effectiveProposal as unknown as Record<string, unknown>,
+        previousSnapshot: prevSnapshot as unknown as Record<string, unknown>,
+        status: 'applied',
+      });
+
+      res.json({
+        ok: true,
+        personality: updated,
+        trainingNotes: nextValues.studio.trainingNotes,
+        event: updatedEvent,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to apply training change' });
+    }
+  });
+
+  app.post('/api/bot/training/reject/:eventId', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const updated = await store.updateTrainingEvent(req.params.eventId, user.id, {
+        status: 'rejected',
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Training proposal not found' });
+        return;
+      }
+      res.json({ ok: true, event: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to reject training proposal' });
+    }
+  });
+
+  app.post('/api/bot/training/undo/:eventId', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const event = await store.getTrainingEventById(req.params.eventId, user.id);
+      if (!event || !event.previousSnapshot) {
+        res.status(404).json({ error: 'No undo snapshot available for this entry' });
+        return;
+      }
+      const prev = event.previousSnapshot as {
+        tone?: string;
+        language?: string;
+        responseLength?: 'concise' | 'balanced' | 'detailed';
+        personalityStudio?: Record<string, unknown>;
+      };
+      const updated = await store.updateBotPersonality(user.id, {
+        tone: prev.tone,
+        language: prev.language,
+        responseLength: prev.responseLength,
+        personalityStudio: prev.personalityStudio,
+      });
+      const updatedEvent = await store.updateTrainingEvent(event.id, user.id, {
+        status: 'undone',
+      });
+      res.json({
+        ok: true,
+        personality: updated,
+        trainingNotes: normalizePersonalityStudio(updated.personalityStudio).trainingNotes,
+        event: updatedEvent,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to undo training change' });
+    }
+  });
+
+  app.patch('/api/bot/training/notes', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          personality: z.array(z.string().trim().min(1).max(300)).max(25),
+          knowledge: z.array(z.string().trim().min(1).max(300)).max(25),
+          behaviour: z.array(z.string().trim().min(1).max(300)).max(25),
+          businessRules: z.array(z.string().trim().min(1).max(300)).max(25),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid training notes payload' });
+        return;
+      }
+      const { personality } = await store.getBotDashboard(user.id);
+      const studio = normalizePersonalityStudio(personality.personalityStudio);
+      studio.trainingNotes = parsed.data as TrainingNotes;
+      studio.completionMeta.trainedAt = new Date().toISOString();
+
+      const updated = await store.updateBotPersonality(user.id, {
+        personalityStudio: studio as unknown as Record<string, unknown>,
+      });
+      res.json({
+        ok: true,
+        personality: updated,
+        trainingNotes: studio.trainingNotes,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to save training notes' });
+    }
+  });
+
+  app.delete('/api/bot/training/history', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      await store.clearTrainingEvents(user.id, 'training');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to clear training history' });
+    }
+  });
+
+  // === Personality Randomizer & Snapshots (Parts 5 & 6) ===
+  app.post('/api/bot/randomize', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const proposal = generateRandomizedPersonality(Math.floor(Math.random() * 100));
+      res.json({ ok: true, proposal });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Randomizer failed' });
+    }
+  });
+
+  app.post('/api/bot/versions', async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z.object({ label: z.string().trim().min(1).max(60) }).safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide a snapshot label' });
+        return;
+      }
+      const { personality } = await store.getBotDashboard(user.id);
+      const version = await store.savePersonalityVersion({
+        userId: user.id,
+        label: parsed.data.label,
+        snapshot: personality as unknown as Record<string, unknown>,
+      });
+      res.status(201).json({ ok: true, version });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to save version' });
     }
   });
 
@@ -718,10 +1535,9 @@ export async function createApp() {
         return;
       }
 
-      const [{ personality }, providers, existingDocs] = await Promise.all([
+      const [{ personality }, providers] = await Promise.all([
         store.getBotDashboard(user.id),
         store.listAiProviders(),
-        store.listKnowledgeDocs(user.id),
       ]);
 
       const calibration = await runSurveyResearchAndCalibration({
@@ -742,24 +1558,13 @@ export async function createApp() {
         preferredModel: personality.modelId,
       });
 
-      // Keep within 15 docs by replacing oldest survey dossier if full
-      if (existingDocs.length >= 15) {
-        const oldSurvey = existingDocs.find((d) => d.fileName === 'survey-research.md');
-        if (oldSurvey) {
-          await store.deleteKnowledgeDoc(oldSurvey.id, user.id);
-        } else {
-          res.status(400).json({ error: 'Maximum of 15 training docs reached. Delete an older item first.' });
-          return;
-        }
-      }
-
-      const doc = await store.addKnowledgeDoc({
+      const { doc } = await processAndIndexKnowledgeDoc({
         userId: user.id,
         title: calibration.dossierTitle,
         fileName: 'survey-research.md',
-        docType: 'markdown',
-        charCount: calibration.dossierMarkdown.length,
-        contentText: calibration.dossierMarkdown,
+        rawText: calibration.dossierMarkdown,
+        collection: 'Trained Briefs',
+        sourceType: 'text',
       });
 
       let updatedPersonality = personality;
@@ -775,43 +1580,11 @@ export async function createApp() {
         });
       }
 
-      if (calibration.totalTokens > 0) {
-        await store.recordAiUsage({
-          userId: user.id,
-          providerId: calibration.providerId,
-          modelId: calibration.modelUsed,
-          promptTokens: calibration.promptTokens,
-          completionTokens: calibration.completionTokens,
-          totalTokens: calibration.totalTokens,
-        });
-      }
-
-      await store.logAudit({
-        actorUserId: user.id,
-        action: 'bot.survey_trained',
-        targetType: 'bot_knowledge_doc',
-        targetId: doc.id,
-        metadata: {
-          interests: parsed.data.interests,
-          musicPreferences: parsed.data.musicPreferences,
-          engine: calibration.engineUsed,
-          metrics: calibration.metrics,
-        },
-      });
-
       res.status(201).json({
         ok: true,
         calibration,
         updatedPersonality,
-        doc: {
-          id: doc.id,
-          title: doc.title,
-          fileName: doc.fileName,
-          docType: doc.docType,
-          charCount: doc.charCount,
-          preview: doc.contentText.slice(0, 220),
-          createdAt: doc.createdAt,
-        },
+        doc: formatKnowledgeDocCard(doc),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Survey research & training failed' });
@@ -835,6 +1608,7 @@ export async function createApp() {
     emergencyStop: z.boolean().optional(),
     maxHistoryMessages: z.number().int().min(2).max(30).optional(),
     modelId: z.string().trim().min(2).max(120).optional(),
+    personalityStudio: z.any().optional(),
   });
 
   app.patch('/api/bot/config', async (req, res) => {
@@ -846,36 +1620,82 @@ export async function createApp() {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI configuration' });
         return;
       }
-      const updated = await store.updateBotPersonality(user.id, parsed.data);
+      const patchPayload = { ...parsed.data };
+      if (patchPayload.personalityStudio !== undefined) {
+        patchPayload.personalityStudio = normalizePersonalityStudio(
+          patchPayload.personalityStudio as Record<string, unknown>
+        ) as unknown as Record<string, unknown>;
+      }
+      const updated = await store.updateBotPersonality(user.id, patchPayload);
       res.json({ ok: true, personality: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save configuration' });
     }
   });
 
-  app.post('/api/bot/test', rateLimit('bot-test', 30, 60_000), async (req, res) => {
+  app.post('/api/bot/test', rateLimit('bot-test', 40, 60_000), async (req, res) => {
     try {
       const user = await requireAuthUser(req, res);
       if (!user) return;
-      const parsed = z.object({ message: z.string().trim().min(1).max(1200) }).safeParse(req.body);
+      const parsed = z
+        .object({
+          message: z.string().trim().min(1).max(1500),
+          history: z
+            .array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(2000) }))
+            .max(16)
+            .optional(),
+          overridePersonality: z.any().optional(),
+        })
+        .safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'Enter a test message' });
         return;
       }
-      const [{ personality }, providers, knowledgeDocs] = await Promise.all([
+      const [{ personality }, providers, knowledgeDocs, knowledgeChunks] = await Promise.all([
         store.getBotDashboard(user.id),
         store.listAiProviders(),
         store.listKnowledgeDocs(user.id),
+        store.listKnowledgeChunks(user.id),
       ]);
-      const preferredProviderId = await store.getModelProviderId(personality.modelId);
+
+      const activeCfg = parsed.data.overridePersonality
+        ? {
+            ...personality,
+            ...parsed.data.overridePersonality,
+            personalityStudio: normalizePersonalityStudio(
+              parsed.data.overridePersonality.personalityStudio ?? personality.personalityStudio
+            ),
+          }
+        : {
+            ...personality,
+            personalityStudio: normalizePersonalityStudio(personality.personalityStudio),
+          };
+
+      const [preferredProviderId, resolvedAppUrl] = await Promise.all([
+        store.getModelProviderId(activeCfg.modelId),
+        store.getPublicAppUrl(extractPublicOriginFromRequest(req)),
+      ]);
 
       const result = await executeBotPipeline({
         message: parsed.data.message,
-        personality,
+        history: parsed.data.history ?? [],
+        personality: activeCfg as BotPersonalityConfig,
         knowledgeDocs,
+        knowledgeChunks,
         providers,
         preferredProviderId,
+        appUrl: resolvedAppUrl,
       });
+
+      if (!parsed.data.overridePersonality) {
+        const curStudio = normalizePersonalityStudio(personality.personalityStudio);
+        if (!curStudio.completionMeta.sandboxTestedAt) {
+          curStudio.completionMeta.sandboxTestedAt = new Date().toISOString();
+          await store.updateBotPersonality(user.id, {
+            personalityStudio: curStudio as unknown as Record<string, unknown>,
+          });
+        }
+      }
 
       if (result.totalTokens > 0) {
         await store.recordAiUsage({
@@ -891,6 +1711,84 @@ export async function createApp() {
       res.json({ ok: true, ...result });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'AI test failed' });
+    }
+  });
+
+  app.post('/api/bot/compare', rateLimit('bot-compare', 20, 60_000), async (req, res) => {
+    try {
+      const user = await requireAuthUser(req, res);
+      if (!user) return;
+      const parsed = z
+        .object({
+          message: z.string().trim().min(1).max(1200),
+          variantA: z.object({
+            label: z.string().max(60),
+            tone: z.string().max(40).optional(),
+            responseLength: z.enum(['concise', 'balanced', 'detailed']).optional(),
+            studio: z.any().optional(),
+            systemPrompt: z.string().max(4000).optional(),
+          }),
+          variantB: z.object({
+            label: z.string().max(60),
+            tone: z.string().max(40).optional(),
+            responseLength: z.enum(['concise', 'balanced', 'detailed']).optional(),
+            studio: z.any().optional(),
+            systemPrompt: z.string().max(4000).optional(),
+          }),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide a prompt and two personality variants to compare.' });
+        return;
+      }
+
+      const [{ personality }, providers, knowledgeDocs, knowledgeChunks] = await Promise.all([
+        store.getBotDashboard(user.id),
+        store.listAiProviders(),
+        store.listKnowledgeDocs(user.id),
+        store.listKnowledgeChunks(user.id),
+      ]);
+      const [preferredProviderId, resolvedAppUrl] = await Promise.all([
+        store.getModelProviderId(personality.modelId),
+        store.getPublicAppUrl(extractPublicOriginFromRequest(req)),
+      ]);
+
+      const buildCfg = (v: typeof parsed.data.variantA): BotPersonalityConfig => ({
+        ...(personality as unknown as BotPersonalityConfig),
+        tone: v.tone ?? personality.tone,
+        responseLength: v.responseLength ?? personality.responseLength,
+        systemPrompt: v.systemPrompt ?? personality.systemPrompt,
+        personalityStudio: normalizePersonalityStudio(v.studio ?? personality.personalityStudio),
+      });
+
+      const [resA, resB] = await Promise.all([
+        executeBotPipeline({
+          message: parsed.data.message,
+          personality: buildCfg(parsed.data.variantA),
+          knowledgeDocs,
+          knowledgeChunks,
+          providers,
+          preferredProviderId,
+          appUrl: resolvedAppUrl,
+        }),
+        executeBotPipeline({
+          message: parsed.data.message,
+          personality: buildCfg(parsed.data.variantB),
+          knowledgeDocs,
+          knowledgeChunks,
+          providers,
+          preferredProviderId,
+          appUrl: resolvedAppUrl,
+        }),
+      ]);
+
+      res.json({
+        ok: true,
+        a: { label: parsed.data.variantA.label, ...resA },
+        b: { label: parsed.data.variantB.label, ...resB },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Side-by-side comparison failed' });
     }
   });
 

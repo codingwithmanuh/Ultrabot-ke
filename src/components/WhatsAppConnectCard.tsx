@@ -28,6 +28,8 @@ interface WaConnectionState {
   qrExpiresAt: string | null;
   qrExpired?: boolean;
   lastError: string | null;
+  authAlert?: string | null;
+  lastDisconnectCode?: number | null;
   lastConnectedAt: string | null;
   lastActivityAt: string | null;
   workerConfigured: boolean;
@@ -255,6 +257,31 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
             >
               <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Help
             </a>
+          </div>
+        )}
+
+        {wa?.authAlert && !isConnected && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-900/60 bg-red-950/35 px-4 py-3 text-xs text-red-200">
+            <div>
+              <p className="font-semibold text-red-300">
+                WhatsApp Session Attention ({wa.authAlert.replace(/_/g, ' ')})
+              </p>
+              <p className="mt-0.5 text-red-200/85">
+                {wa.authAlert === 'logged_out'
+                  ? 'This device was logged out from your phone’s Linked Devices list. Generate a fresh QR code or pairing code below.'
+                  : wa.authAlert === 'connection_replaced'
+                    ? 'Another WhatsApp Web session replaced this link. Reconnect or link again cleanly.'
+                    : 'Authentication requires re-linking so auto-replies resume cleanly.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void startConnect(method)}
+              className="shrink-0 rounded-lg border border-red-400/40 bg-red-500/20 px-3 py-1.5 font-semibold text-white hover:bg-red-500/35 disabled:opacity-50"
+            >
+              Re-Link Device
+            </button>
           </div>
         )}
 

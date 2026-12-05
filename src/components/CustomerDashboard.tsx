@@ -1,44 +1,46 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
-  Bot,
   CheckCircle2,
   Cloud,
-  Code2,
   CreditCard,
-  Download,
   ExternalLink,
-  FileText,
-  Globe,
-  HelpCircle,
   LogOut,
   MessageCircle,
   MessageSquare,
   Music,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
-  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Trash2,
-  Upload,
-  Users,
 } from 'lucide-react';
+import {
+  computeBotCompletion,
+  createDefaultPersonalityStudioConfig,
+  normalizePersonalityStudio,
+  type BotCompletionSummary,
+  type PersonalityStudioConfig,
+} from '../../shared/botTypes';
 import { apiFetch } from '../lib/api';
 import { readLocalDraft, writeLocalDraft } from '../lib/draftStorage';
 import type { SessionUser } from './AuthView';
-import MarkdownRenderer from './MarkdownRenderer';
+import BotCreatorStudio from './BotCreatorStudio';
+import BotPlayground, { type SavedPersonalityVersion } from './BotPlayground';
+import KnowledgeBaseManager, { type KnowledgeDocCard } from './KnowledgeBaseManager';
 import MobileBottomNav from './MobileBottomNav';
 import NeonBootLoader from './NeonBootLoader';
+import PersonalityStudio from './PersonalityStudio';
 import { PWAInstallButton } from './PWAInstallButton';
 import TextSizeControl from './TextSizeControl';
+import TrainingChatPanel from './TrainingChatPanel';
 import WhatsAppConnectCard from './WhatsAppConnectCard';
 import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
-import aiTrainingCore from '../assets/images/ai_training_core_1795944176960.jpg';
 
 interface Plan {
   id: string;
@@ -79,13 +81,14 @@ interface RecentMessage {
   createdAt: string;
 }
 
-interface KnowledgeDocItem {
+interface FailedMessageItem {
   id: string;
-  title: string;
-  fileName: string;
-  docType: 'pdf' | 'code' | 'markdown' | 'text' | string;
-  charCount: number;
-  preview: string;
+  remoteJid: string;
+  content: string;
+  status: string;
+  retryCount: number;
+  lastError: string | null;
+  nextRetryAt: string | null;
   createdAt: string;
 }
 
@@ -93,14 +96,6 @@ type TabKey = 'whatsapp' | 'ai' | 'train' | 'activity' | 'billing';
 
 const WHATSAPP_SUPPORT_URL =
   'https://wa.me/254746100508?text=Hello%20Ultimate%20Bot%20Support%2C%20I%20need%20help%20with%20my%20bot.';
-
-const SANDBOX_PROMPTS = [
-  'Hi, what do you offer and what are your prices?',
-  'Summarize my uploaded training docs or code!',
-  '!search Kenya M-Pesa business tips',
-  '!dl https://example.com',
-  '!help',
-];
 
 const QUICK_OPENROUTER_SLUGS = [
   'openrouter/auto',
@@ -223,6 +218,7 @@ interface PersonalityPayload {
   maxHistoryMessages: number;
   autoReplyEnabled: boolean;
   emergencyStop: boolean;
+  personalityStudio?: PersonalityStudioConfig;
 }
 
 export default function CustomerDashboard({
@@ -236,7 +232,6 @@ export default function CustomerDashboard({
 }) {
   const tabKey = `ub_cust_tab_${user.id}`;
   const personalityDraftKey = `ub_cust_personality_${user.id}`;
-  const trainDraftKey = `ub_cust_train_${user.id}`;
   const surveyDraftKey = `ub_cust_survey_${user.id}`;
   const miscDraftKey = `ub_cust_misc_${user.id}`;
 
@@ -244,6 +239,8 @@ export default function CustomerDashboard({
     const saved = readLocalDraft<TabKey>(tabKey)?.data;
     return saved && ['whatsapp', 'ai', 'train', 'activity', 'billing'].includes(saved) ? saved : 'whatsapp';
   });
+  const [aiSubView, setAiSubView] = useState<'studio' | 'creator' | 'playground'>('studio');
+  const [trainSubView, setTrainSubView] = useState<'chat' | 'knowledge' | 'survey'>('chat');
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
 
   const [botName, setBotName] = useState(user.role === 'admin' ? 'Ultimate Bot 999' : 'Ultimate Bot');
@@ -264,13 +261,19 @@ export default function CustomerDashboard({
   const [maxHistoryMessages, setMaxHistoryMessages] = useState(12);
   const [autoReplyEnabled, setAutoReplyEnabled] = useState(true);
   const [emergencyStop, setEmergencyStop] = useState(false);
+  const [personalityStudio, setPersonalityStudio] = useState<PersonalityStudioConfig>(() =>
+    createDefaultPersonalityStudioConfig()
+  );
 
   const [personaPresets, setPersonaPresets] = useState<PersonaPreset[]>([]);
   const [models, setModels] = useState<AiModel[]>([]);
   const [activeProviderCount, setActiveProviderCount] = useState(0);
   const [builtInAiReady, setBuiltInAiReady] = useState(false);
   const [recentMessages, setRecentMessages] = useState<RecentMessage[]>([]);
-  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDocItem[]>([]);
+  const [failedMessages, setFailedMessages] = useState<FailedMessageItem[]>([]);
+  const [retryingFailedId, setRetryingFailedId] = useState<string | null>(null);
+  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDocCard[]>([]);
+  const [savedVersions, setSavedVersions] = useState<SavedPersonalityVersion[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [paymentHistory, setPaymentHistory] = useState<PaymentItem[]>([]);
   const [lipwaConfigured, setLipwaConfigured] = useState(false);
@@ -283,19 +286,7 @@ export default function CustomerDashboard({
   const [lastAutosavedAt, setLastAutosavedAt] = useState<number | null>(null);
   const [configNotice, setConfigNotice] = useState('');
   const [configError, setConfigError] = useState('');
-
-  // Train AI state (restored from offline draft)
-  const initialTrainDraft = useMemo(
-    () => readLocalDraft<{ docTitle: string; docFileName: string; docRawText: string }>(trainDraftKey)?.data,
-    [trainDraftKey]
-  );
-  const [docTitle, setDocTitle] = useState(initialTrainDraft?.docTitle || '');
-  const [docFileName, setDocFileName] = useState(initialTrainDraft?.docFileName || 'notes.md');
-  const [docRawText, setDocRawText] = useState(initialTrainDraft?.docRawText || '');
-  const [uploadingDoc, setUploadingDoc] = useState(false);
   const [trainNotice, setTrainNotice] = useState('');
-  const [trainError, setTrainError] = useState('');
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Topic & Music Style Survey State (restored from offline draft)
   const initialSurveyDraft = useMemo(() => {
@@ -346,24 +337,11 @@ export default function CustomerDashboard({
   );
   const [surveyError, setSurveyError] = useState('');
 
-  // Misc drafts (Sandbox & Billing phone)
+  // Misc drafts (Billing phone)
   const initialMiscDraft = useMemo(
-    () => readLocalDraft<{ testInput: string; mpesaPhone: string }>(miscDraftKey)?.data,
+    () => readLocalDraft<{ mpesaPhone: string }>(miscDraftKey)?.data,
     [miscDraftKey]
   );
-
-  // Sandbox state
-  const [testInput, setTestInput] = useState(initialMiscDraft?.testInput || '');
-  const [testResult, setTestResult] = useState<{
-    reply: string;
-    providerName: string;
-    model: string;
-    totalTokens: number;
-    toolUsed?: string;
-    mediaUrl?: string;
-  } | null>(null);
-  const [testError, setTestError] = useState('');
-  const [testingAi, setTestingAi] = useState(false);
 
   // Messages & live inbox state
   const [msgFilter, setMsgFilter] = useState<'all' | 'inbound' | 'outbound'>('all');
@@ -414,13 +392,16 @@ export default function CustomerDashboard({
             maxHistoryMessages: number;
             autoReplyEnabled: boolean;
             emergencyStop: boolean;
+            personalityStudio?: PersonalityStudioConfig;
           };
+          connection?: { status: string };
           subscription: { status: string; trialEndsAt: string | null; currentPeriodEnd: string | null };
           models: AiModel[];
           activeProviderCount: number;
           builtInAiReady: boolean;
           personaPresets: PersonaPreset[];
-          knowledgeDocs: KnowledgeDocItem[];
+          knowledgeDocs: KnowledgeDocCard[];
+          versions?: SavedPersonalityVersion[];
           recentMessages: RecentMessage[];
         }>('/api/bot/config'),
         apiFetch<{
@@ -451,9 +432,13 @@ export default function CustomerDashboard({
         setMaxHistoryMessages(d.maxHistoryMessages);
         setAutoReplyEnabled(d.autoReplyEnabled);
         setEmergencyStop(d.emergencyStop);
+        setPersonalityStudio(
+          normalizePersonalityStudio(d.personalityStudio ?? botData.personality?.personalityStudio)
+        );
         setAutoSaveState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'saving');
       } else if (botData.personality) {
         const p = botData.personality;
+        const normalizedStudio = normalizePersonalityStudio(p.personalityStudio);
         const normalized: PersonalityPayload = {
           botName: p.botName,
           personaPreset: p.personaPreset || fallbackPreset,
@@ -471,6 +456,7 @@ export default function CustomerDashboard({
           maxHistoryMessages: p.maxHistoryMessages,
           autoReplyEnabled: p.autoReplyEnabled,
           emergencyStop: p.emergencyStop,
+          personalityStudio: normalizedStudio,
         };
         setBotName(normalized.botName);
         setPersonaPreset(normalized.personaPreset);
@@ -488,14 +474,17 @@ export default function CustomerDashboard({
         setMaxHistoryMessages(normalized.maxHistoryMessages);
         setAutoReplyEnabled(normalized.autoReplyEnabled);
         setEmergencyStop(normalized.emergencyStop);
+        setPersonalityStudio(normalizedStudio);
         lastSavedJsonRef.current = JSON.stringify(normalized);
         writeLocalDraft(personalityDraftKey, normalized, false);
       }
+      if (botData.connection?.status) setWaStatus(botData.connection.status);
       setPersonaPresets(botData.personaPresets || []);
       setModels(botData.models || []);
       setActiveProviderCount(botData.activeProviderCount ?? 0);
       setBuiltInAiReady(Boolean(botData.builtInAiReady));
       setKnowledgeDocs(botData.knowledgeDocs || []);
+      setSavedVersions(botData.versions || []);
       setRecentMessages(botData.recentMessages || []);
       setPlans(payData.plans || []);
       setPaymentHistory(payData.payments || []);
@@ -527,6 +516,7 @@ export default function CustomerDashboard({
         setMaxHistoryMessages(d.maxHistoryMessages);
         setAutoReplyEnabled(d.autoReplyEnabled);
         setEmergencyStop(d.emergencyStop);
+        setPersonalityStudio(normalizePersonalityStudio(d.personalityStudio));
       }
       setAutoSaveState('offline');
     } finally {
@@ -539,9 +529,11 @@ export default function CustomerDashboard({
     try {
       const res = await apiFetch<{
         messages: RecentMessage[];
+        failedMessages?: FailedMessageItem[];
         connectionStatus?: string;
       }>('/api/messages?limit=120');
       setRecentMessages(res.messages || []);
+      setFailedMessages(res.failedMessages || []);
       if (res.connectionStatus) setWaStatus(res.connectionStatus);
     } catch {
       // ignore transient message poll errors
@@ -584,6 +576,7 @@ export default function CustomerDashboard({
       maxHistoryMessages: Number(maxHistoryMessages) || 12,
       autoReplyEnabled,
       emergencyStop,
+      personalityStudio,
     }),
     [
       botName,
@@ -602,6 +595,33 @@ export default function CustomerDashboard({
       maxHistoryMessages,
       autoReplyEnabled,
       emergencyStop,
+      personalityStudio,
+    ]
+  );
+
+  const botCompletion = useMemo<BotCompletionSummary>(
+    () =>
+      computeBotCompletion({
+        personality: {
+          botName,
+          systemPrompt,
+          language,
+          welcomeMessage,
+          autoReplyEnabled,
+        },
+        studio: personalityStudio,
+        readyDocCount: knowledgeDocs.filter((d) => d.status === 'ready').length,
+        whatsappStatus: waStatus,
+      }),
+    [
+      botName,
+      systemPrompt,
+      language,
+      welcomeMessage,
+      autoReplyEnabled,
+      personalityStudio,
+      knowledgeDocs,
+      waStatus,
     ]
   );
 
@@ -667,14 +687,6 @@ export default function CustomerDashboard({
     return () => clearTimeout(timer);
   }, [currentPersonalityPayload, loadingWorkspace, personalityDraftKey, syncPersonalityPayload]);
 
-  // 2-Second Offline Draft Autosave for Training Notes, Survey & Misc Forms
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      writeLocalDraft(trainDraftKey, { docTitle, docFileName, docRawText }, false);
-    }, 2000);
-    return () => clearTimeout(timer);
-  }, [docTitle, docFileName, docRawText, trainDraftKey]);
-
   useEffect(() => {
     const timer = setTimeout(() => {
       writeLocalDraft(
@@ -711,10 +723,10 @@ export default function CustomerDashboard({
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      writeLocalDraft(miscDraftKey, { testInput, mpesaPhone }, false);
+      writeLocalDraft(miscDraftKey, { mpesaPhone }, false);
     }, 2000);
     return () => clearTimeout(timer);
-  }, [testInput, mpesaPhone, miscDraftKey]);
+  }, [mpesaPhone, miscDraftKey]);
 
   // Flush pending offline personality changes as soon as connection comes back
   useEffect(() => {
@@ -785,7 +797,7 @@ export default function CustomerDashboard({
       const res = await apiFetch<{
         calibration: SurveyCalibrationResponse;
         updatedPersonality: PersonalityPayload;
-        doc: KnowledgeDocItem;
+        doc: KnowledgeDocCard;
       }>('/api/bot/survey-train', {
         method: 'POST',
         body: JSON.stringify({
@@ -835,104 +847,16 @@ export default function CustomerDashboard({
     }
   }
 
-  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadingDoc(true);
-    setTrainError('');
-    setTrainNotice('');
+  async function retryFailedMessage(failedId: string) {
+    setRetryingFailedId(failedId);
+    setMsgError('');
     try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read the selected file'));
-        reader.readAsDataURL(file);
-      });
-
-      const res = await apiFetch<{ doc: KnowledgeDocItem }>('/api/bot/knowledge', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: docTitle.trim() || file.name,
-          fileName: file.name,
-          mimeType: file.type,
-          base64Data,
-        }),
-      });
-      setKnowledgeDocs((prev) => [res.doc, ...prev]);
-      setDocTitle('');
-      setTrainNotice(
-        `Trained on "${res.doc.fileName}" (${res.doc.charCount.toLocaleString()} chars extracted). Test it in your Sandbox!`
-      );
+      await apiFetch(`/api/messages/retry/${failedId}`, { method: 'POST' });
+      await loadMessages();
     } catch (err) {
-      setTrainError(err instanceof Error ? err.message : 'Failed to process file');
+      setMsgError(err instanceof Error ? err.message : 'Retry failed');
     } finally {
-      setUploadingDoc(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  }
-
-  async function handlePasteTrainingSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!docRawText.trim()) return;
-    setUploadingDoc(true);
-    setTrainError('');
-    setTrainNotice('');
-    try {
-      const fileName = docFileName.trim() || 'notes.md';
-      const res = await apiFetch<{ doc: KnowledgeDocItem }>('/api/bot/knowledge', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: docTitle.trim() || fileName,
-          fileName,
-          rawText: docRawText,
-        }),
-      });
-      setKnowledgeDocs((prev) => [res.doc, ...prev]);
-      setDocTitle('');
-      setDocRawText('');
-      setTrainNotice(`Saved "${res.doc.title}" (${res.doc.charCount.toLocaleString()} chars) into your bot's memory!`);
-    } catch (err) {
-      setTrainError(err instanceof Error ? err.message : 'Unable to save training notes');
-    } finally {
-      setUploadingDoc(false);
-    }
-  }
-
-  async function removeKnowledgeDoc(id: string) {
-    setTrainError('');
-    try {
-      await apiFetch(`/api/bot/knowledge/${id}`, { method: 'DELETE' });
-      setKnowledgeDocs((prev) => prev.filter((d) => d.id !== id));
-      setTrainNotice('Training item removed.');
-    } catch (err) {
-      setTrainError(err instanceof Error ? err.message : 'Unable to delete training item');
-    }
-  }
-
-  async function runSandboxTest(messageOverride?: string) {
-    const msg = (messageOverride ?? testInput).trim();
-    if (!msg) return;
-    if (messageOverride) setTestInput(messageOverride);
-    setTestingAi(true);
-    setTestError('');
-    setTestResult(null);
-    try {
-      const res = await apiFetch<{
-        reply: string;
-        providerName: string;
-        model: string;
-        totalTokens: number;
-        toolUsed?: string;
-        mediaUrl?: string;
-      }>('/api/bot/test', {
-        method: 'POST',
-        body: JSON.stringify({ message: msg }),
-      });
-      setTestResult(res);
-    } catch (err) {
-      setTestError(err instanceof Error ? err.message : 'AI test failed');
-    } finally {
-      setTestingAi(false);
+      setRetryingFailedId(null);
     }
   }
 
@@ -1039,8 +963,8 @@ export default function CustomerDashboard({
 
   const navItems: Array<{ key: TabKey; label: string; shortLabel: string; icon: React.ReactNode }> = [
     { key: 'whatsapp', label: 'WhatsApp Link', shortLabel: 'WhatsApp', icon: <MessageSquare className="h-4 w-4" /> },
-    { key: 'ai', label: 'Style & Replies', shortLabel: 'Style', icon: <Sparkles className="h-4 w-4" /> },
-    { key: 'train', label: 'Training & Survey', shortLabel: 'Training', icon: <BookOpen className="h-4 w-4" /> },
+    { key: 'ai', label: 'Bot Studio', shortLabel: 'Studio', icon: <Sparkles className="h-4 w-4" /> },
+    { key: 'train', label: 'Train & Knowledge', shortLabel: 'Training', icon: <BookOpen className="h-4 w-4" /> },
     { key: 'activity', label: 'Messages', shortLabel: 'Messages', icon: <Activity className="h-4 w-4" /> },
     { key: 'billing', label: 'Billing & Plans', shortLabel: 'Billing', icon: <CreditCard className="h-4 w-4" /> },
   ];
@@ -1373,390 +1297,180 @@ export default function CustomerDashboard({
           )}
 
           {tab === 'ai' && (
-            <div className="space-y-6">
-              {/* Persona Presets Selector */}
-              {personaPresets.length > 0 && (
-                <section className="glass-card rounded-2xl p-6">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3.5">
-                    <div>
-                      <h2 className="flex items-center gap-2 font-display text-base font-semibold text-white">
-                        <Sparkles className="h-4 w-4 text-[#00FF88]" /> Choose a Reply Style
-                      </h2>
-                      <p className="mt-0.5 text-xs text-zinc-400">
-                        Pick a starting voice below, then adjust tone, model, or instructions to sound like you.
-                      </p>
-                    </div>
-                    <span className="font-mono text-xs text-[#00FF88]">{aiReadyLabel}</span>
-                  </div>
-
-                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    {personaPresets.map((preset) => {
-                      const active = personaPreset === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => applyPreset(preset)}
-                          className={`rounded-xl p-3.5 text-left transition-all ${
-                            active
-                              ? 'neon-glow-card'
-                              : 'border border-white/10 bg-black/40 hover:border-[#00FF88]/40'
-                          }`}
-                        >
-                          <p className={`text-xs font-semibold ${active ? 'text-[#00FF88]' : 'text-white'}`}>
-                            {preset.name}
-                          </p>
-                          <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">{preset.tagline}</p>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              <div className="grid gap-6 lg:grid-cols-12">
-                {/* Personality Form */}
-                <form
-                  onSubmit={saveBotConfig}
-                  className="neon-glow-card space-y-4 rounded-2xl p-6 lg:col-span-7"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-4">
-                    <div>
-                      <h2 className="font-display text-base font-semibold text-white">
-                        Assistant Setup
-                      </h2>
-                      <p className="text-xs text-zinc-400">
-                        {autoSaveState === 'offline'
-                          ? 'Saved locally offline — auto-syncs when reconnected.'
-                          : autoSaveState === 'saving'
-                            ? 'Autosaving changes...'
-                            : 'Changes save automatically every 2 seconds.'}
-                      </p>
-                    </div>
+            <div className="space-y-5">
+              <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-2 sm:p-2.5">
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {(
+                    [
+                      { id: 'studio', label: 'Personality Mixer & 20 Cards' },
+                      { id: 'creator', label: 'Create Bot With AI' },
+                      { id: 'playground', label: 'Playground & Compare' },
+                    ] as const
+                  ).map((sub) => (
                     <button
+                      key={sub.id}
                       type="button"
-                      onClick={() => setEmergencyStop((v) => !v)}
-                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold ${
-                        emergencyStop
-                          ? 'bg-red-600 text-white'
-                          : 'border border-white/15 bg-black/50 text-zinc-300 hover:border-red-900/60'
+                      onClick={() => setAiSubView(sub.id)}
+                      className={`min-h-[40px] rounded-xl px-4 py-2 font-semibold transition-colors ${
+                        aiSubView === sub.id
+                          ? 'bg-[#00FF88] text-black'
+                          : 'text-zinc-300 hover:bg-white/[0.05] hover:text-white'
                       }`}
                     >
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                      {emergencyStop ? 'Replies Paused' : 'Pause All Replies'}
+                      {sub.label}
                     </button>
-                  </div>
+                  ))}
+                </div>
+                <span className="px-2 font-mono text-xs tabular-nums text-[#00FF88]">
+                  {botCompletion.percent}% ready
+                </span>
+              </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Bot Display Name</label>
-                      <input
-                        value={botName}
-                        onChange={(e) => setBotName(e.target.value)}
-                        className="glass-input w-full rounded-xl px-3.5 py-2 text-sm text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">AI Model (OpenRouter / Pool)</label>
-                      <select
-                        value={modelId}
-                        onChange={(e) => setModelId(e.target.value)}
-                        className="glass-input w-full rounded-xl px-3 py-2 text-sm text-white"
-                      >
-                        <option value="auto">Auto (Best Active AI Engine)</option>
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name || m.id}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  {availableOpenRouterChips.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-zinc-400">Quick Models:</span>
-                      {availableOpenRouterChips.map((slug) => (
-                        <button
-                          key={slug}
-                          type="button"
-                          onClick={() => setModelId(slug)}
-                          className={`rounded-lg px-2 py-1 font-mono text-[10px] transition-colors ${
-                            modelId === slug
-                              ? 'bg-[#00FF88] font-semibold text-black'
-                              : 'border border-white/10 bg-black/50 text-zinc-300 hover:border-[#00FF88]/50'
-                          }`}
-                        >
-                          {slug}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Reply Tone</label>
-                      <select
-                        value={tone}
-                        onChange={(e) => setTone(e.target.value)}
-                        className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white"
-                      >
-                        <option value="professional">Professional</option>
-                        <option value="friendly">Friendly &amp; Fun</option>
-                        <option value="concise">Short &amp; Direct</option>
-                        <option value="sales">Sales &amp; Bookings</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Language</label>
-                      <select
-                        value={language}
-                        onChange={(e) => setLanguage(e.target.value)}
-                        className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white"
-                      >
-                        <option value="Auto-detect">Auto-detect</option>
-                        <option value="English">English</option>
-                        <option value="Swahili">Swahili</option>
-                        <option value="English & Swahili">English + Swahili</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Reply Length</label>
-                      <select
-                        value={responseLength}
-                        onChange={(e) =>
-                          setResponseLength(e.target.value as 'concise' | 'balanced' | 'detailed')
-                        }
-                        className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white"
-                      >
-                        <option value="concise">Concise</option>
-                        <option value="balanced">Balanced</option>
-                        <option value="detailed">Detailed</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1.5 block text-xs text-zinc-400">Business Instructions</label>
-                    <textarea
-                      rows={4}
-                      value={systemPrompt}
-                      onChange={(e) => setSystemPrompt(e.target.value)}
-                      placeholder="Describe your products, prices, working hours, delivery areas, or fun personality traits..."
-                      className="glass-input w-full rounded-xl p-3 text-sm text-white"
-                    />
-                  </div>
-
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <div className="sm:col-span-2">
-                      <label className="mb-1.5 block text-xs text-zinc-400">
-                        Custom Footer Signature (Optional)
-                      </label>
-                      <input
-                        value={signature}
-                        onChange={(e) => setSignature(e.target.value)}
-                        placeholder="e.g. Reply !help for commands"
-                        className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white placeholder:text-zinc-600"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Command Prefix</label>
-                      <select
-                        value={commandPrefix}
-                        onChange={(e) => setCommandPrefix(e.target.value)}
-                        className="glass-input w-full rounded-xl px-3 py-2 font-mono text-xs text-white"
-                      >
-                        <option value="!">! (e.g. !search)</option>
-                        <option value="/">/ (e.g. /search)</option>
-                        <option value=".">. (e.g. .search)</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1.5 block text-xs text-zinc-400">
-                      First-Time Greeting (Optional)
-                    </label>
-                    <input
-                      value={welcomeMessage}
-                      onChange={(e) => setWelcomeMessage(e.target.value)}
-                      placeholder="e.g. Karibu! Ask about our catalog or type !search to look up anything."
-                      className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white placeholder:text-zinc-600"
-                    />
-                  </div>
-
-                  {/* Skill Toggles */}
-                  <div className="grid gap-2.5 rounded-xl border border-white/10 bg-black/40 p-3.5 sm:grid-cols-2">
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
-                      <input
-                        type="checkbox"
-                        checked={enableWebSearch}
-                        onChange={(e) => setEnableWebSearch(e.target.checked)}
-                        className="accent-[#00FF88]"
-                      />
-                      <Globe className="h-3.5 w-3.5 text-[#00FF88]" />
-                      Live Web Search ({commandPrefix}search)
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
-                      <input
-                        type="checkbox"
-                        checked={enableUrlDownload}
-                        onChange={(e) => setEnableUrlDownload(e.target.checked)}
-                        className="accent-[#00FF88]"
-                      />
-                      <Download className="h-3.5 w-3.5 text-[#00FF88]" />
-                      Link &amp; Media Helper ({commandPrefix}dl)
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
-                      <input
-                        type="checkbox"
-                        checked={enableGroupReplies}
-                        onChange={(e) => setEnableGroupReplies(e.target.checked)}
-                        className="accent-[#00FF88]"
-                      />
-                      <Users className="h-3.5 w-3.5 text-[#00FF88]" />
-                      Reply in WhatsApp Groups
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
-                      <input
-                        type="checkbox"
-                        checked={autoReplyEnabled}
-                        onChange={(e) => setAutoReplyEnabled(e.target.checked)}
-                        className="accent-[#00FF88]"
-                      />
-                      <Bot className="h-3.5 w-3.5 text-[#00FF88]" />
-                      Auto-Reply to Direct Chats
-                    </label>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-                    <div className="flex items-center gap-2 text-xs text-zinc-400">
-                      <span>Chat memory:</span>
-                      <input
-                        type="number"
-                        min={2}
-                        max={30}
-                        value={maxHistoryMessages}
-                        onChange={(e) => setMaxHistoryMessages(Number(e.target.value))}
-                        className="glass-input w-16 rounded-lg px-2 py-1 text-center font-mono text-xs text-white"
-                      />
-                      <span>msgs</span>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={savingConfig}
-                      className="neon-glow-btn whitespace-nowrap rounded-xl bg-[#00FF88] px-5 py-2.5 text-xs font-semibold text-black disabled:opacity-50"
-                    >
-                      {savingConfig ? 'Saving...' : 'Save Settings'}
-                    </button>
-                  </div>
-
-                  {configNotice && <p className="text-xs text-[#00FF88]">{configNotice}</p>}
-                  {configError && <p className="text-xs text-red-400">{configError}</p>}
-                </form>
-
-                {/* Live Markdown Sandbox */}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void runSandboxTest();
+              {aiSubView === 'studio' && (
+                <PersonalityStudio
+                  botName={botName}
+                  setBotName={setBotName}
+                  personaPreset={personaPreset}
+                  setPersonaPreset={setPersonaPreset}
+                  systemPrompt={systemPrompt}
+                  setSystemPrompt={setSystemPrompt}
+                  tone={tone}
+                  setTone={setTone}
+                  language={language}
+                  setLanguage={setLanguage}
+                  responseLength={responseLength}
+                  setResponseLength={setResponseLength}
+                  welcomeMessage={welcomeMessage}
+                  setWelcomeMessage={setWelcomeMessage}
+                  signature={signature}
+                  setSignature={setSignature}
+                  commandPrefix={commandPrefix}
+                  setCommandPrefix={setCommandPrefix}
+                  enableWebSearch={enableWebSearch}
+                  setEnableWebSearch={setEnableWebSearch}
+                  enableUrlDownload={enableUrlDownload}
+                  setEnableUrlDownload={setEnableUrlDownload}
+                  enableGroupReplies={enableGroupReplies}
+                  setEnableGroupReplies={setEnableGroupReplies}
+                  modelId={modelId}
+                  setModelId={setModelId}
+                  maxHistoryMessages={maxHistoryMessages}
+                  setMaxHistoryMessages={setMaxHistoryMessages}
+                  autoReplyEnabled={autoReplyEnabled}
+                  setAutoReplyEnabled={setAutoReplyEnabled}
+                  emergencyStop={emergencyStop}
+                  setEmergencyStop={setEmergencyStop}
+                  studio={personalityStudio}
+                  setStudio={setPersonalityStudio}
+                  completion={botCompletion}
+                  personaPresets={personaPresets}
+                  models={models}
+                  availableOpenRouterChips={availableOpenRouterChips}
+                  aiReadyLabel={aiReadyLabel}
+                  autoSaveState={autoSaveState}
+                  savingConfig={savingConfig}
+                  configNotice={configNotice}
+                  configError={configError}
+                  onSaveManual={(e) => void saveBotConfig(e)}
+                  onApplyQuickPreset={applyPreset}
+                  onOpenCreator={() => setAiSubView('creator')}
+                  onOpenPlayground={() => setAiSubView('playground')}
+                  onOpenTrainTab={() => {
+                    setTab('train');
+                    setTrainSubView('knowledge');
                   }}
-                  className="glass-card flex flex-col justify-between space-y-4 rounded-2xl p-6 lg:col-span-5"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
-                      <h2 className="font-display text-base font-semibold text-white">Preview Chat</h2>
-                      <span className="font-mono text-[11px] text-[#00FF88]">
-                        {knowledgeDocs.length} Docs Loaded
-                      </span>
-                    </div>
-                    <p className="text-xs text-zinc-400">
-                      Test normal questions, your uploaded PDF/code docs,{' '}
-                      <span className="font-mono text-zinc-200">{commandPrefix}search</span>, or{' '}
-                      <span className="font-mono text-zinc-200">{commandPrefix}dl &lt;url&gt;</span>.
-                    </p>
+                  onOpenWhatsAppTab={() => setTab('whatsapp')}
+                  onSnapshotSaved={loadWorkspace}
+                />
+              )}
 
-                    <div className="flex flex-wrap gap-1.5">
-                      {SANDBOX_PROMPTS.map((sample) => (
-                        <button
-                          key={sample}
-                          type="button"
-                          onClick={() => void runSandboxTest(sample)}
-                          className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88]"
-                        >
-                          {sample.length > 26 ? `${sample.slice(0, 26)}…` : sample}
-                        </button>
-                      ))}
-                    </div>
+              {aiSubView === 'creator' && (
+                <BotCreatorStudio
+                  currentProfile={{
+                    botName,
+                    tone,
+                    language,
+                    responseLength,
+                    systemPrompt,
+                    welcomeMessage,
+                    studio: personalityStudio,
+                  }}
+                  readyDocCount={knowledgeDocs.filter((d) => d.status === 'ready').length}
+                  onApplied={async () => {
+                    writeLocalDraft(personalityDraftKey, currentPersonalityPayload, false);
+                    await loadWorkspace();
+                  }}
+                  onGoToStudio={() => setAiSubView('studio')}
+                />
+              )}
 
-                    <textarea
-                      rows={3}
-                      placeholder={`Try asking a question or type ${commandPrefix}search Nairobi weather...`}
-                      value={testInput}
-                      onChange={(e) => setTestInput(e.target.value)}
-                      className="glass-input w-full rounded-xl p-3 text-sm text-white"
-                    />
-                    <button
-                      type="submit"
-                      disabled={testingAi || !testInput.trim()}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#00FF88]/40 bg-black/50 py-2.5 text-xs font-semibold text-[#00FF88] transition-colors hover:bg-[#00FF88] hover:text-black disabled:opacity-50"
-                    >
-                      <Send className="h-3.5 w-3.5" /> {testingAi ? 'Running Bot...' : 'Test Bot Reply'}
-                    </button>
-                  </div>
-
-                  <div className="min-h-48 space-y-2.5 rounded-xl border border-white/10 bg-black/60 p-4 text-xs">
-                    {testError && <p className="text-red-400">{testError}</p>}
-                    {testResult ? (
-                      <>
-                        {testResult.toolUsed && (
-                          <p className="font-mono text-[11px] text-[#00A3FF]">
-                            Skill triggered: {testResult.toolUsed}
-                          </p>
-                        )}
-                        <MarkdownRenderer content={testResult.reply} className="text-zinc-200" />
-                        {testResult.mediaUrl && (
-                          <a
-                            href={testResult.mediaUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#00FF88] hover:underline"
-                          >
-                            <ExternalLink className="h-3 w-3" /> Open extracted media link
-                          </a>
-                        )}
-                        <p className="border-t border-white/10 pt-2 font-mono text-[11px] text-zinc-500">
-                          {testResult.providerName} · {testResult.model} · {testResult.totalTokens} tokens
-                        </p>
-                      </>
-                    ) : (
-                      !testError && (
-                        <p className="text-zinc-500">Your formatted bot preview response will appear here.</p>
-                      )
-                    )}
-                  </div>
-                </form>
-              </div>
-
-              <div className="glass-card rounded-2xl p-5 text-xs text-zinc-400">
-                <p className="flex items-center gap-1.5 font-semibold text-white">
-                  <HelpCircle className="h-3.5 w-3.5 text-[#00FF88]" /> WhatsApp Commands Cheat Sheet
-                </p>
-                <p className="mt-1.5 leading-relaxed">
-                  Anyone chatting with your bot can type <span className="font-mono text-zinc-200">{commandPrefix}help</span>{' '}
-                  for commands, <span className="font-mono text-zinc-200">{commandPrefix}persona</span> to see your
-                  bot&apos;s profile, <span className="font-mono text-zinc-200">{commandPrefix}search &lt;topic&gt;</span>{' '}
-                  for live web info, or <span className="font-mono text-zinc-200">{commandPrefix}dl &lt;url&gt;</span>{' '}
-                  to inspect links and extract downloadable media.
-                </p>
-              </div>
+              {aiSubView === 'playground' && (
+                <BotPlayground
+                  commandPrefix={commandPrefix}
+                  readyDocCount={knowledgeDocs.filter((d) => d.status === 'ready').length}
+                  currentStudio={personalityStudio}
+                  currentTone={tone}
+                  currentResponseLength={responseLength}
+                  currentSystemPrompt={systemPrompt}
+                  versions={savedVersions}
+                  onApplyPresetOrVariant={(patch) => {
+                    if (patch.tone) setTone(patch.tone);
+                    if (patch.responseLength) setResponseLength(patch.responseLength);
+                    if (patch.studio) setPersonalityStudio(normalizePersonalityStudio(patch.studio));
+                    if (patch.systemPrompt) setSystemPrompt(patch.systemPrompt);
+                    setConfigNotice(`Loaded "${patch.label}" — autosaving in 2s.`);
+                  }}
+                  onSandboxTested={loadWorkspace}
+                />
+              )}
             </div>
           )}
 
-          {/* TAB 3: TRAINING & SURVEY — TOPICS + MUSIC PREFERENCES + PDFs/CODE */}
+          {/* TAB 3: TRAIN & KNOWLEDGE — TRAINING CHAT, KNOWLEDGE BASE & SURVEY */}
           {tab === 'train' && (
-            <div className="space-y-6">
-              {/* Topic & Music Style Survey Trainer */}
+            <div className="space-y-5">
+              <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-2 sm:p-2.5">
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {(
+                    [
+                      { id: 'chat', label: 'Training Chat & Notes' },
+                      { id: 'knowledge', label: `Knowledge Base (${knowledgeDocs.length})` },
+                      { id: 'survey', label: 'Topic & Music Survey' },
+                    ] as const
+                  ).map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => setTrainSubView(sub.id)}
+                      className={`min-h-[40px] rounded-xl px-4 py-2 font-semibold transition-colors ${
+                        trainSubView === sub.id
+                          ? 'bg-[#00FF88] text-black'
+                          : 'text-zinc-300 hover:bg-white/[0.05] hover:text-white'
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+                {trainNotice && <span className="px-2 text-xs text-[#00FF88]">{trainNotice}</span>}
+              </div>
+
+              {trainSubView === 'chat' && (
+                <TrainingChatPanel onNotesOrConfigChanged={loadWorkspace} />
+              )}
+
+              {trainSubView === 'knowledge' && (
+                <KnowledgeBaseManager
+                  docs={knowledgeDocs}
+                  onRefresh={loadWorkspace}
+                  onGoToPlayground={() => {
+                    setTab('ai');
+                    setAiSubView('playground');
+                  }}
+                />
+              )}
+
+              {trainSubView === 'survey' && (
               <section className="neon-glow-card space-y-5 rounded-2xl p-6">
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-4">
                   <div>
@@ -2039,215 +1753,48 @@ export default function CustomerDashboard({
                   </div>
                 )}
               </section>
-
-              <div className="grid gap-6 lg:grid-cols-12">
-                <section className="neon-glow-card overflow-hidden rounded-2xl lg:col-span-5">
-                  <div className="relative h-44 w-full border-b border-white/10">
-                    <img
-                      src={aiTrainingCore}
-                      alt="Train AI with PDFs and Source Code"
-                      className="h-full w-full object-cover object-center"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black via-black/45 to-transparent" />
-                    <div className="absolute inset-x-5 bottom-3.5 flex items-center justify-between">
-                      <div>
-                        <p className="text-[11px] font-semibold text-[#00FF88]">Knowledge Base</p>
-                        <h2 className="font-display text-base font-semibold text-white">
-                          Upload PDFs, Code or Docs
-                        </h2>
-                      </div>
-                      <img src="/icon.svg" alt="" className="h-8 w-8 rounded-lg" />
-                    </div>
-                  </div>
-
-                  <div className="space-y-4 p-6 text-xs">
-                    <p className="leading-relaxed text-zinc-300">
-                      Teach your bot your prices, catalog PDFs, TypeScript/Python/JSON codebases, or Markdown FAQs.
-                      Uploaded knowledge is automatically searched when customers chat on WhatsApp or in the Sandbox.
-                    </p>
-
-                    <div>
-                      <label className="mb-1.5 block text-zinc-400">Optional Document Title</label>
-                      <input
-                        value={docTitle}
-                        onChange={(e) => setDocTitle(e.target.value)}
-                        placeholder="e.g. 2026 Price Catalog or API Guide"
-                        className="glass-input w-full rounded-xl px-3.5 py-2 text-xs text-white"
-                      />
-                    </div>
-
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".pdf,.txt,.md,.mdx,.csv,.json,.ts,.tsx,.js,.jsx,.py,.sql,.html,.css,.yml,.yaml,.sh"
-                      onChange={(e) => void handleFileSelect(e)}
-                      className="hidden"
-                    />
-
-                    <button
-                      type="button"
-                      disabled={uploadingDoc}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#00FF88]/50 bg-[#00FF88]/[0.06] px-4 py-6 text-center transition-colors hover:bg-[#00FF88]/10 disabled:opacity-50"
-                    >
-                      <Upload className="h-6 w-6 text-[#00FF88]" />
-                      <span className="font-semibold text-white">
-                        {uploadingDoc ? 'Extracting Knowledge...' : 'Tap to Upload PDF, Code or Markdown'}
-                      </span>
-                      <span className="text-[11px] text-zinc-400">
-                        Max 4.5 MB · Supports .pdf, .ts, .py, .js, .json, .sql, .md, .txt
-                      </span>
-                    </button>
-
-                    {trainNotice && (
-                      <p className="rounded-xl border border-[#00FF88]/40 bg-[#00FF88]/10 px-3.5 py-2.5 text-[#00FF88]">
-                        {trainNotice}
-                      </p>
-                    )}
-                    {trainError && (
-                      <p className="rounded-xl border border-red-900/60 bg-red-950/35 px-3.5 py-2.5 text-red-400">
-                        {trainError}
-                      </p>
-                    )}
-                  </div>
-                </section>
-
-                {/* Paste Code / Markdown / Notes Directly */}
-                <form
-                  onSubmit={handlePasteTrainingSubmit}
-                  className="glass-card flex flex-col justify-between space-y-4 rounded-2xl p-6 lg:col-span-7"
-                >
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-                      <div>
-                        <h3 className="flex items-center gap-2 font-display text-base font-semibold text-white">
-                          <Code2 className="h-4 w-4 text-[#00A3FF]" /> Or Paste Code, Markdown &amp; FAQs
-                        </h3>
-                        <p className="mt-0.5 text-xs text-zinc-400">
-                          Great for fast price lists, product scripts, jokes, or code snippets.
-                        </p>
-                      </div>
-                      <span className="font-mono text-[11px] text-zinc-400">
-                        {knowledgeDocs.length} / 15 docs
-                      </span>
-                    </div>
-
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-xs text-zinc-400">Label / Title</label>
-                        <input
-                          value={docTitle}
-                          onChange={(e) => setDocTitle(e.target.value)}
-                          placeholder="e.g. Delivery Rules & Prices"
-                          className="glass-input w-full rounded-xl px-3 py-2 text-xs text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs text-zinc-400">File Type Extension</label>
-                        <select
-                          value={docFileName}
-                          onChange={(e) => setDocFileName(e.target.value)}
-                          className="glass-input w-full rounded-xl px-3 py-2 font-mono text-xs text-white"
-                        >
-                          <option value="notes.md">Markdown (.md)</option>
-                          <option value="snippet.ts">TypeScript (.ts)</option>
-                          <option value="script.py">Python (.py)</option>
-                          <option value="catalog.json">JSON (.json)</option>
-                          <option value="faq.txt">Plain Text (.txt)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="mb-1.5 block text-xs text-zinc-400">Training Content</label>
-                      <textarea
-                        rows={8}
-                        value={docRawText}
-                        onChange={(e) => setDocRawText(e.target.value)}
-                        placeholder={`Paste your FAQ, product prices, or source code here...\n\nExample:\n# Glow Kit Prices\n- 3-Piece Glow Kit: KES 2,850\n- Westlands Delivery: KES 200`}
-                        className="glass-input w-full rounded-xl p-3 font-mono text-xs text-white placeholder:text-zinc-600"
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={uploadingDoc || docRawText.trim().length < 10}
-                    className="neon-glow-btn inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#00FF88] py-2.5 text-xs font-semibold text-black disabled:opacity-45"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    {uploadingDoc ? 'Saving Training Note...' : 'Add to Bot Memory'}
-                  </button>
-                </form>
-              </div>
-
-              {/* Uploaded Knowledge List */}
-              <section className="glass-card rounded-2xl p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
-                  <div>
-                    <h3 className="font-display text-sm font-semibold text-white">
-                      Trained Knowledge Files ({knowledgeDocs.length})
-                    </h3>
-                    <p className="text-xs text-zinc-400">
-                      Your bot automatically references these files when answering WhatsApp chats.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setTab('ai')}
-                    className="rounded-xl border border-[#00FF88]/40 px-3 py-1.5 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black"
-                  >
-                    Test in Sandbox →
-                  </button>
-                </div>
-
-                {knowledgeDocs.length === 0 ? (
-                  <p className="py-8 text-center text-xs text-zinc-500">
-                    No training files uploaded yet. Add a PDF, code snippet, or FAQ above!
-                  </p>
-                ) : (
-                  <div className="mt-4 grid gap-3 md:grid-cols-2">
-                    {knowledgeDocs.map((doc) => (
-                      <div
-                        key={doc.id}
-                        className="flex flex-col justify-between gap-2.5 rounded-xl border border-white/10 bg-black/50 p-4 text-xs"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              {doc.docType === 'code' ? (
-                                <Code2 className="h-3.5 w-3.5 shrink-0 text-[#00A3FF]" />
-                              ) : (
-                                <FileText className="h-3.5 w-3.5 shrink-0 text-[#00FF88]" />
-                              )}
-                              <p className="truncate font-semibold text-white">{doc.title}</p>
-                            </div>
-                            <p className="mt-1 font-mono text-[11px] text-zinc-400">
-                              {doc.docType.toUpperCase()} · {doc.charCount.toLocaleString()} chars ·{' '}
-                              {new Date(doc.createdAt).toLocaleDateString()}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void removeKnowledgeDoc(doc.id)}
-                            aria-label={`Delete ${doc.title}`}
-                            className="shrink-0 rounded-lg border border-red-900/60 p-1.5 text-red-400 hover:bg-red-950/40"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                        <p className="line-clamp-2 rounded-lg bg-white/[0.03] p-2 font-mono text-[11px] text-zinc-400">
-                          {doc.preview}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
+              )}
             </div>
           )}
 
           {tab === 'activity' && (
+            <div className="space-y-5">
+              {failedMessages.length > 0 && (
+                <section className="rounded-2xl border border-amber-700/50 bg-amber-950/25 p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-700/30 pb-2.5">
+                    <p className="flex items-center gap-2 font-semibold text-amber-300">
+                      <AlertTriangle className="h-4 w-4" /> Pending / Failed Outbound Messages ({failedMessages.length})
+                    </p>
+                    <span className="text-zinc-400">Auto-retry runs automatically when WhatsApp is connected</span>
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {failedMessages.slice(0, 5).map((fm) => (
+                      <div
+                        key={fm.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/50 p-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="font-mono text-white">
+                            {formatContactLabel(fm.remoteJid).label} · {fm.status.toUpperCase()} (attempts {fm.retryCount})
+                          </p>
+                          <p className="mt-0.5 line-clamp-1 text-zinc-300">{fm.content}</p>
+                          {fm.lastError && <p className="mt-0.5 text-red-400">{fm.lastError}</p>}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={retryingFailedId === fm.id}
+                          onClick={() => void retryFailedMessage(fm.id)}
+                          className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#00FF88]/40 bg-[#00FF88]/10 px-3 py-1.5 font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black disabled:opacity-50"
+                        >
+                          <RotateCcw className={`h-3.5 w-3.5 ${retryingFailedId === fm.id ? 'animate-spin' : ''}`} />
+                          Retry Now
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
             <section className="glass-card rounded-2xl p-4 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
                 <div>
@@ -2513,6 +2060,7 @@ export default function CustomerDashboard({
                 </div>
               )}
             </section>
+            </div>
           )}
 
           {tab === 'billing' && (

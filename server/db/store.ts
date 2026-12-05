@@ -77,6 +77,7 @@ export interface BotPersonalityRecord {
   emergencyStop: boolean;
   maxHistoryMessages: number;
   modelId: string | null;
+  personalityStudio: Record<string, unknown>;
   updatedAt: string;
 }
 
@@ -86,8 +87,64 @@ export interface KnowledgeDocRecord {
   title: string;
   fileName: string;
   docType: string;
+  sourceType: string;
+  collection: string;
+  status: string;
+  fileSizeBytes: number;
+  pageCount: number;
+  chunkCount: number;
   charCount: number;
   contentText: string;
+  fileBlobBase64?: string | null;
+  errorMessage?: string | null;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface KnowledgeChunkRecord {
+  id: string;
+  docId: string;
+  userId: string;
+  chunkIndex: number;
+  pageNumber: number;
+  collection: string;
+  content: string;
+  keywords: string;
+  tokenEstimate: number;
+  createdAt: string;
+}
+
+export interface TrainingEventRecord {
+  id: string;
+  userId: string;
+  mode: string;
+  role: string;
+  content: string;
+  proposedPatch: Record<string, unknown> | null;
+  previousSnapshot: Record<string, unknown> | null;
+  status: string;
+  createdAt: string;
+}
+
+export interface PersonalityVersionRecord {
+  id: string;
+  userId: string;
+  label: string;
+  snapshot: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface FailedMessageRecord {
+  id: string;
+  userId: string;
+  sessionId: string;
+  remoteJid: string;
+  content: string;
+  errorMessage: string;
+  attempts: number;
+  status: string;
+  nextRetryAt: string;
   createdAt: string;
 }
 
@@ -208,6 +265,10 @@ interface LocalDbShape {
   botConnections: BotConnectionRecord[];
   botPersonalities: BotPersonalityRecord[];
   botKnowledgeDocs: KnowledgeDocRecord[];
+  botKnowledgeChunks: KnowledgeChunkRecord[];
+  botTrainingEvents: TrainingEventRecord[];
+  botPersonalityVersions: PersonalityVersionRecord[];
+  botFailedMessages: FailedMessageRecord[];
   botMessages: BotMessageRecord[];
   subscriptionPlans: PlanRecord[];
   subscriptions: SubscriptionRecord[];
@@ -415,6 +476,7 @@ async function ensureNeonTablesAndSeed() {
   await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_web_search boolean NOT NULL DEFAULT true;`;
   await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_url_download boolean NOT NULL DEFAULT true;`;
   await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS enable_group_replies boolean NOT NULL DEFAULT false;`;
+  await sql`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS personality_studio jsonb NOT NULL DEFAULT '{}'::jsonb;`;
   await sql`
     CREATE TABLE IF NOT EXISTS bot_knowledge_docs (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -422,12 +484,88 @@ async function ensureNeonTablesAndSeed() {
       title text NOT NULL,
       file_name text NOT NULL,
       doc_type text NOT NULL DEFAULT 'text',
+      source_type text NOT NULL DEFAULT 'file',
+      collection text NOT NULL DEFAULT 'General',
+      status text NOT NULL DEFAULT 'ready',
+      file_size_bytes integer NOT NULL DEFAULT 0,
+      page_count integer NOT NULL DEFAULT 1,
+      chunk_count integer NOT NULL DEFAULT 0,
       char_count integer NOT NULL DEFAULT 0,
       content_text text NOT NULL,
+      file_blob_base64 text,
+      error_message text,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS source_type text NOT NULL DEFAULT 'file';`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS collection text NOT NULL DEFAULT 'General';`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'ready';`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS file_size_bytes integer NOT NULL DEFAULT 0;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS page_count integer NOT NULL DEFAULT 1;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS chunk_count integer NOT NULL DEFAULT 0;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS file_blob_base64 text;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS error_message text;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb;`;
+  await sql`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_knowledge_user ON bot_knowledge_docs(user_id, created_at);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_knowledge_chunks (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      doc_id uuid NOT NULL REFERENCES bot_knowledge_docs(id) ON DELETE CASCADE,
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      chunk_index integer NOT NULL,
+      page_number integer NOT NULL DEFAULT 1,
+      collection text NOT NULL DEFAULT 'General',
+      content text NOT NULL,
+      keywords text NOT NULL DEFAULT '',
+      token_estimate integer NOT NULL DEFAULT 0,
       created_at timestamptz NOT NULL DEFAULT now()
     );
   `;
-  await sql`CREATE INDEX IF NOT EXISTS idx_bot_knowledge_user ON bot_knowledge_docs(user_id, created_at);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_chunks_doc ON bot_knowledge_chunks(doc_id, chunk_index);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_chunks_user ON bot_knowledge_chunks(user_id, collection);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_training_events (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mode text NOT NULL DEFAULT 'training',
+      role text NOT NULL,
+      content text NOT NULL,
+      proposed_patch jsonb,
+      previous_snapshot jsonb,
+      status text NOT NULL DEFAULT 'logged',
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_training_events_user ON bot_training_events(user_id, mode, created_at);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_personality_versions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      label text NOT NULL,
+      snapshot jsonb NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_versions_user ON bot_personality_versions(user_id, created_at);`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS bot_failed_messages (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_id text NOT NULL,
+      remote_jid text NOT NULL,
+      content text NOT NULL,
+      error_message text NOT NULL,
+      attempts integer NOT NULL DEFAULT 1,
+      status text NOT NULL DEFAULT 'pending_retry',
+      next_retry_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_failed_msgs_retry ON bot_failed_messages(status, next_retry_at);`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bot_failed_msgs_user ON bot_failed_messages(user_id, created_at);`;
   await sql`
     CREATE TABLE IF NOT EXISTS bot_messages (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -567,6 +705,10 @@ function readLocalDb(): LocalDbShape {
       data = JSON.parse(fs.readFileSync(filePath, 'utf8')) as LocalDbShape;
       if (!data.aiProviders) data.aiProviders = [];
       if (!data.botKnowledgeDocs) data.botKnowledgeDocs = [];
+      if (!data.botKnowledgeChunks) data.botKnowledgeChunks = [];
+      if (!data.botTrainingEvents) data.botTrainingEvents = [];
+      if (!data.botPersonalityVersions) data.botPersonalityVersions = [];
+      if (!data.botFailedMessages) data.botFailedMessages = [];
       if (!data.systemSettings) data.systemSettings = {};
       if (!data.whatsappAuthKeys) data.whatsappAuthKeys = {};
       for (const p of data.botPersonalities) {
@@ -579,6 +721,16 @@ function readLocalDb(): LocalDbShape {
         if (p.enableWebSearch === undefined) p.enableWebSearch = true;
         if (p.enableUrlDownload === undefined) p.enableUrlDownload = true;
         if (p.enableGroupReplies === undefined) p.enableGroupReplies = false;
+        if (!p.personalityStudio) p.personalityStudio = {};
+      }
+      for (const d of data.botKnowledgeDocs) {
+        if (!d.sourceType) d.sourceType = 'file';
+        if (!d.collection) d.collection = 'General';
+        if (!d.status) d.status = 'ready';
+        if (d.fileSizeBytes === undefined) d.fileSizeBytes = d.contentText?.length ?? 0;
+        if (d.pageCount === undefined) d.pageCount = 1;
+        if (d.chunkCount === undefined) d.chunkCount = 0;
+        if (!d.metadata) d.metadata = {};
       }
     } catch {
       data = null;
@@ -592,6 +744,10 @@ function readLocalDb(): LocalDbShape {
       botConnections: [],
       botPersonalities: [],
       botKnowledgeDocs: [],
+      botKnowledgeChunks: [],
+      botTrainingEvents: [],
+      botPersonalityVersions: [],
+      botFailedMessages: [],
       botMessages: [],
       subscriptionPlans: DEFAULT_PLANS.map((p) => ({
         id: crypto.randomUUID(),
@@ -894,6 +1050,7 @@ export const store = {
       emergencyStop: false,
       maxHistoryMessages: 12,
       modelId: 'auto',
+      personalityStudio: {},
       updatedAt: now,
     });
     const freePlan = db.subscriptionPlans.find((p) => p.priceKes === 0 && p.active) ?? null;
@@ -1560,6 +1717,7 @@ export const store = {
         emergencyStop: false,
         maxHistoryMessages: 12,
         modelId: 'auto',
+        personalityStudio: {},
         updatedAt: new Date().toISOString(),
       };
       db.botPersonalities.push(personality);
@@ -1650,6 +1808,7 @@ export const store = {
       emergencyStop: boolean;
       maxHistoryMessages: number;
       modelId: string;
+      personalityStudio: Record<string, unknown>;
     }>
   ): Promise<BotPersonalityRecord> {
     if (hasNeonUrl()) {
@@ -2406,6 +2565,11 @@ export const store = {
     db.botConnections = db.botConnections.filter((b) => b.userId !== userId);
     db.botPersonalities = db.botPersonalities.filter((p) => p.userId !== userId);
     db.botMessages = db.botMessages.filter((m) => m.userId !== userId);
+    db.botKnowledgeDocs = db.botKnowledgeDocs.filter((d) => d.userId !== userId);
+    db.botKnowledgeChunks = db.botKnowledgeChunks.filter((c) => c.userId !== userId);
+    db.botTrainingEvents = db.botTrainingEvents.filter((e) => e.userId !== userId);
+    db.botPersonalityVersions = db.botPersonalityVersions.filter((v) => v.userId !== userId);
+    db.botFailedMessages = db.botFailedMessages.filter((f) => f.userId !== userId);
     db.subscriptions = db.subscriptions.filter((s) => s.userId !== userId);
     writeLocalDb(db);
   },
@@ -2443,6 +2607,89 @@ export const store = {
     }
     const db = readLocalDb();
     db.systemSettings.worker_config = { url: clean, autoRegistered: false };
+    writeLocalDb(db);
+  },
+
+  async getPublicAppUrl(preferredOrigin?: string | null): Promise<string> {
+    const normalizePublic = (raw?: string | null): string | null => {
+      const trimmed = String(raw ?? '').trim();
+      if (!trimmed) return null;
+      const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      try {
+        const u = new URL(candidate);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        const host = u.hostname.toLowerCase();
+        if (!host || host === 'localhost' || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]') {
+          return null;
+        }
+        if (!host.includes('.')) return null;
+        return u.origin.replace(/\/$/, '');
+      } catch {
+        return null;
+      }
+    };
+
+    const directPreferred = normalizePublic(preferredOrigin);
+    if (directPreferred) return directPreferred;
+
+    const envUrl =
+      normalizePublic(cleanEnv('APP_URL')) ||
+      normalizePublic(cleanEnv('VERCEL_PROJECT_PRODUCTION_URL')) ||
+      normalizePublic(cleanEnv('VERCEL_URL')) ||
+      normalizePublic(cleanEnv('RENDER_EXTERNAL_URL')) ||
+      normalizePublic(cleanEnv('RAILWAY_PUBLIC_DOMAIN'));
+    if (envUrl) return envUrl;
+
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.systemSettings)
+        .where(eq(schema.systemSettings.key, 'public_app_url'))
+        .limit(1);
+      const saved = normalizePublic(row?.value?.url ? String(row.value.url) : null);
+      if (saved) return saved;
+    } else {
+      const cfg = readLocalDb().systemSettings.public_app_url;
+      const saved = normalizePublic(cfg?.url ? String(cfg.url) : null);
+      if (saved) return saved;
+    }
+
+    return 'https://ultimatebot.vercel.app';
+  },
+
+  async savePublicAppUrl(rawUrl: string): Promise<void> {
+    const trimmed = String(rawUrl ?? '').trim();
+    if (!trimmed) return;
+    const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    let origin = '';
+    try {
+      const u = new URL(candidate);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      const host = u.hostname.toLowerCase();
+      if (!host || host === 'localhost' || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]') {
+        return;
+      }
+      if (!host.includes('.')) return;
+      origin = u.origin.replace(/\/$/, '');
+    } catch {
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .insert(schema.systemSettings)
+        .values({ key: 'public_app_url', value: { url: origin, updatedAt: nowIso }, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.systemSettings.key,
+          set: { value: { url: origin, updatedAt: nowIso }, updatedAt: new Date() },
+        });
+      return;
+    }
+    const db = readLocalDb();
+    db.systemSettings.public_app_url = { url: origin, updatedAt: nowIso };
     writeLocalDb(db);
   },
 
@@ -2990,15 +3237,225 @@ export const store = {
     if (hasNeonUrl()) {
       await ensureNeonTablesAndSeed();
       const rows = await getNeon()
-        .select()
+        .select({
+          id: schema.botKnowledgeDocs.id,
+          userId: schema.botKnowledgeDocs.userId,
+          title: schema.botKnowledgeDocs.title,
+          fileName: schema.botKnowledgeDocs.fileName,
+          docType: schema.botKnowledgeDocs.docType,
+          sourceType: schema.botKnowledgeDocs.sourceType,
+          collection: schema.botKnowledgeDocs.collection,
+          status: schema.botKnowledgeDocs.status,
+          fileSizeBytes: schema.botKnowledgeDocs.fileSizeBytes,
+          pageCount: schema.botKnowledgeDocs.pageCount,
+          chunkCount: schema.botKnowledgeDocs.chunkCount,
+          charCount: schema.botKnowledgeDocs.charCount,
+          contentText: schema.botKnowledgeDocs.contentText,
+          errorMessage: schema.botKnowledgeDocs.errorMessage,
+          metadata: schema.botKnowledgeDocs.metadata,
+          createdAt: schema.botKnowledgeDocs.createdAt,
+          updatedAt: schema.botKnowledgeDocs.updatedAt,
+        })
         .from(schema.botKnowledgeDocs)
         .where(eq(schema.botKnowledgeDocs.userId, userId))
         .orderBy(desc(schema.botKnowledgeDocs.createdAt));
-      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+      return rows.map((r) => ({
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      }));
     }
     return readLocalDb()
       .botKnowledgeDocs.filter((d) => d.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  },
+
+  async getKnowledgeDocById(docId: string, userId: string): Promise<KnowledgeDocRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.botKnowledgeDocs)
+        .where(and(eq(schema.botKnowledgeDocs.id, docId), eq(schema.botKnowledgeDocs.userId, userId)))
+        .limit(1);
+      return row
+        ? { ...row, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() }
+        : null;
+    }
+    return (
+      readLocalDb().botKnowledgeDocs.find((d) => d.id === docId && d.userId === userId) ?? null
+    );
+  },
+
+  async createKnowledgeDocEntry(input: {
+    userId: string;
+    title: string;
+    fileName: string;
+    docType: string;
+    sourceType?: string;
+    collection?: string;
+    status?: string;
+    fileSizeBytes?: number;
+    pageCount?: number;
+    chunkCount?: number;
+    charCount?: number;
+    contentText?: string;
+    fileBlobBase64?: string | null;
+    errorMessage?: string | null;
+    metadata?: Record<string, unknown>;
+  }): Promise<KnowledgeDocRecord> {
+    const now = new Date();
+    const values = {
+      userId: input.userId,
+      title: input.title,
+      fileName: input.fileName,
+      docType: input.docType,
+      sourceType: input.sourceType || 'file',
+      collection: input.collection || 'General',
+      status: input.status || 'uploading',
+      fileSizeBytes: input.fileSizeBytes ?? 0,
+      pageCount: input.pageCount ?? 1,
+      chunkCount: input.chunkCount ?? 0,
+      charCount: input.charCount ?? 0,
+      contentText: input.contentText ?? '',
+      fileBlobBase64: input.fileBlobBase64 ?? null,
+      errorMessage: input.errorMessage ?? null,
+      metadata: input.metadata ?? {},
+      updatedAt: now,
+    };
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [created] = await getNeon().insert(schema.botKnowledgeDocs).values(values).returning();
+      return {
+        ...created,
+        createdAt: created.createdAt.toISOString(),
+        updatedAt: created.updatedAt.toISOString(),
+      };
+    }
+    const db = readLocalDb();
+    const doc: KnowledgeDocRecord = {
+      id: crypto.randomUUID(),
+      ...values,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    db.botKnowledgeDocs.push(doc);
+    writeLocalDb(db);
+    return doc;
+  },
+
+  async updateKnowledgeDocState(
+    docId: string,
+    userId: string,
+    patch: Partial<{
+      title: string;
+      collection: string;
+      docType: string;
+      status: string;
+      fileSizeBytes: number;
+      pageCount: number;
+      chunkCount: number;
+      charCount: number;
+      contentText: string;
+      fileBlobBase64: string | null;
+      errorMessage: string | null;
+      metadata: Record<string, unknown>;
+    }>
+  ): Promise<KnowledgeDocRecord | null> {
+    const now = new Date();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [updated] = await getNeon()
+        .update(schema.botKnowledgeDocs)
+        .set({ ...patch, updatedAt: now })
+        .where(and(eq(schema.botKnowledgeDocs.id, docId), eq(schema.botKnowledgeDocs.userId, userId)))
+        .returning();
+      return updated
+        ? { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString() }
+        : null;
+    }
+    const db = readLocalDb();
+    const doc = db.botKnowledgeDocs.find((d) => d.id === docId && d.userId === userId);
+    if (!doc) return null;
+    Object.assign(doc, patch, { updatedAt: now.toISOString() });
+    writeLocalDb(db);
+    return doc;
+  },
+
+  async replaceKnowledgeDocChunks(
+    docId: string,
+    userId: string,
+    collection: string,
+    chunks: Array<{
+      chunkIndex: number;
+      pageNumber: number;
+      content: string;
+      keywords: string;
+      tokenEstimate: number;
+    }>
+  ): Promise<KnowledgeChunkRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      await db
+        .delete(schema.botKnowledgeChunks)
+        .where(and(eq(schema.botKnowledgeChunks.docId, docId), eq(schema.botKnowledgeChunks.userId, userId)));
+      if (chunks.length === 0) return [];
+      const rows = await db
+        .insert(schema.botKnowledgeChunks)
+        .values(
+          chunks.map((c) => ({
+            docId,
+            userId,
+            chunkIndex: c.chunkIndex,
+            pageNumber: c.pageNumber,
+            collection,
+            content: c.content,
+            keywords: c.keywords,
+            tokenEstimate: c.tokenEstimate,
+          }))
+        )
+        .returning();
+      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    }
+    const db = readLocalDb();
+    db.botKnowledgeChunks = db.botKnowledgeChunks.filter(
+      (c) => !(c.docId === docId && c.userId === userId)
+    );
+    const now = new Date().toISOString();
+    const created: KnowledgeChunkRecord[] = chunks.map((c) => ({
+      id: crypto.randomUUID(),
+      docId,
+      userId,
+      chunkIndex: c.chunkIndex,
+      pageNumber: c.pageNumber,
+      collection,
+      content: c.content,
+      keywords: c.keywords,
+      tokenEstimate: c.tokenEstimate,
+      createdAt: now,
+    }));
+    db.botKnowledgeChunks.push(...created);
+    writeLocalDb(db);
+    return created;
+  },
+
+  async listKnowledgeChunks(userId: string, docId?: string): Promise<KnowledgeChunkRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const whereClause = docId
+        ? and(eq(schema.botKnowledgeChunks.userId, userId), eq(schema.botKnowledgeChunks.docId, docId))
+        : eq(schema.botKnowledgeChunks.userId, userId);
+      const rows = await getNeon()
+        .select()
+        .from(schema.botKnowledgeChunks)
+        .where(whereClause)
+        .orderBy(schema.botKnowledgeChunks.chunkIndex);
+      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    }
+    return readLocalDb()
+      .botKnowledgeChunks.filter((c) => c.userId === userId && (!docId || c.docId === docId))
+      .sort((a, b) => a.chunkIndex - b.chunkIndex);
   },
 
   async addKnowledgeDoc(input: {
@@ -3006,26 +3463,22 @@ export const store = {
     title: string;
     fileName: string;
     docType: string;
+    sourceType?: string;
+    collection?: string;
+    status?: string;
+    fileSizeBytes?: number;
+    pageCount?: number;
+    chunkCount?: number;
     charCount: number;
     contentText: string;
+    fileBlobBase64?: string | null;
+    errorMessage?: string | null;
+    metadata?: Record<string, unknown>;
   }): Promise<KnowledgeDocRecord> {
-    if (hasNeonUrl()) {
-      await ensureNeonTablesAndSeed();
-      const [created] = await getNeon()
-        .insert(schema.botKnowledgeDocs)
-        .values(input)
-        .returning();
-      return { ...created, createdAt: created.createdAt.toISOString() };
-    }
-    const db = readLocalDb();
-    const doc: KnowledgeDocRecord = {
-      id: crypto.randomUUID(),
+    return this.createKnowledgeDocEntry({
       ...input,
-      createdAt: new Date().toISOString(),
-    };
-    db.botKnowledgeDocs.push(doc);
-    writeLocalDb(db);
-    return doc;
+      status: input.status || 'ready',
+    });
   },
 
   async deleteKnowledgeDoc(docId: string, userId: string): Promise<boolean> {
@@ -3040,9 +3493,302 @@ export const store = {
     const db = readLocalDb();
     const before = db.botKnowledgeDocs.length;
     db.botKnowledgeDocs = db.botKnowledgeDocs.filter((d) => !(d.id === docId && d.userId === userId));
+    db.botKnowledgeChunks = db.botKnowledgeChunks.filter((c) => !(c.docId === docId && c.userId === userId));
     if (db.botKnowledgeDocs.length === before) return false;
     writeLocalDb(db);
     return true;
+  },
+
+  async listTrainingEvents(userId: string, mode?: 'creator' | 'training'): Promise<TrainingEventRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const whereClause = mode
+        ? and(eq(schema.botTrainingEvents.userId, userId), eq(schema.botTrainingEvents.mode, mode))
+        : eq(schema.botTrainingEvents.userId, userId);
+      const rows = await getNeon()
+        .select()
+        .from(schema.botTrainingEvents)
+        .where(whereClause)
+        .orderBy(schema.botTrainingEvents.createdAt)
+        .limit(120);
+      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    }
+    return readLocalDb()
+      .botTrainingEvents.filter((e) => e.userId === userId && (!mode || e.mode === mode))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-120);
+  },
+
+  async addTrainingEvent(input: {
+    userId: string;
+    mode: 'creator' | 'training';
+    role: 'user' | 'assistant' | 'system_update';
+    content: string;
+    proposedPatch?: Record<string, unknown> | null;
+    previousSnapshot?: Record<string, unknown> | null;
+    status?: string;
+  }): Promise<TrainingEventRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .insert(schema.botTrainingEvents)
+        .values({
+          userId: input.userId,
+          mode: input.mode,
+          role: input.role,
+          content: input.content,
+          proposedPatch: input.proposedPatch ?? null,
+          previousSnapshot: input.previousSnapshot ?? null,
+          status: input.status || 'logged',
+        })
+        .returning();
+      return { ...row, createdAt: row.createdAt.toISOString() };
+    }
+    const db = readLocalDb();
+    const rec: TrainingEventRecord = {
+      id: crypto.randomUUID(),
+      userId: input.userId,
+      mode: input.mode,
+      role: input.role,
+      content: input.content,
+      proposedPatch: input.proposedPatch ?? null,
+      previousSnapshot: input.previousSnapshot ?? null,
+      status: input.status || 'logged',
+      createdAt: new Date().toISOString(),
+    };
+    db.botTrainingEvents.push(rec);
+    writeLocalDb(db);
+    return rec;
+  },
+
+  async getTrainingEventById(eventId: string, userId: string): Promise<TrainingEventRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.botTrainingEvents)
+        .where(and(eq(schema.botTrainingEvents.id, eventId), eq(schema.botTrainingEvents.userId, userId)))
+        .limit(1);
+      return row ? { ...row, createdAt: row.createdAt.toISOString() } : null;
+    }
+    return readLocalDb().botTrainingEvents.find((e) => e.id === eventId && e.userId === userId) ?? null;
+  },
+
+  async updateTrainingEvent(
+    eventId: string,
+    userId: string,
+    patch: Partial<{
+      proposedPatch: Record<string, unknown> | null;
+      previousSnapshot: Record<string, unknown> | null;
+      status: string;
+      content: string;
+    }>
+  ): Promise<TrainingEventRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .update(schema.botTrainingEvents)
+        .set(patch)
+        .where(and(eq(schema.botTrainingEvents.id, eventId), eq(schema.botTrainingEvents.userId, userId)))
+        .returning();
+      return row ? { ...row, createdAt: row.createdAt.toISOString() } : null;
+    }
+    const db = readLocalDb();
+    const rec = db.botTrainingEvents.find((e) => e.id === eventId && e.userId === userId);
+    if (!rec) return null;
+    Object.assign(rec, patch);
+    writeLocalDb(db);
+    return rec;
+  },
+
+  async clearTrainingEvents(userId: string, mode: 'creator' | 'training'): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .delete(schema.botTrainingEvents)
+        .where(and(eq(schema.botTrainingEvents.userId, userId), eq(schema.botTrainingEvents.mode, mode)));
+      return;
+    }
+    const db = readLocalDb();
+    db.botTrainingEvents = db.botTrainingEvents.filter((e) => !(e.userId === userId && e.mode === mode));
+    writeLocalDb(db);
+  },
+
+  async listPersonalityVersions(userId: string): Promise<PersonalityVersionRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.botPersonalityVersions)
+        .where(eq(schema.botPersonalityVersions.userId, userId))
+        .orderBy(desc(schema.botPersonalityVersions.createdAt))
+        .limit(12);
+      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+    }
+    return readLocalDb()
+      .botPersonalityVersions.filter((v) => v.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 12);
+  },
+
+  async savePersonalityVersion(input: {
+    userId: string;
+    label: string;
+    snapshot: Record<string, unknown>;
+  }): Promise<PersonalityVersionRecord> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon().insert(schema.botPersonalityVersions).values(input).returning();
+      return { ...row, createdAt: row.createdAt.toISOString() };
+    }
+    const db = readLocalDb();
+    const rec: PersonalityVersionRecord = {
+      id: crypto.randomUUID(),
+      ...input,
+      createdAt: new Date().toISOString(),
+    };
+    db.botPersonalityVersions.push(rec);
+    writeLocalDb(db);
+    return rec;
+  },
+
+  async listFailedMessages(userId: string): Promise<FailedMessageRecord[]> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.botFailedMessages)
+        .where(eq(schema.botFailedMessages.userId, userId))
+        .orderBy(desc(schema.botFailedMessages.createdAt))
+        .limit(30);
+      return rows.map((r) => ({
+        ...r,
+        nextRetryAt: r.nextRetryAt.toISOString(),
+        createdAt: r.createdAt.toISOString(),
+      }));
+    }
+    return readLocalDb()
+      .botFailedMessages.filter((m) => m.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 30);
+  },
+
+  async recordFailedMessage(input: {
+    userId: string;
+    sessionId: string;
+    remoteJid: string;
+    content: string;
+    errorMessage: string;
+  }): Promise<FailedMessageRecord> {
+    const nextRetryAt = new Date(Date.now() + 20_000);
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .insert(schema.botFailedMessages)
+        .values({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          remoteJid: input.remoteJid,
+          content: input.content,
+          errorMessage: input.errorMessage.slice(0, 500),
+          attempts: 1,
+          status: 'pending_retry',
+          nextRetryAt,
+        })
+        .returning();
+      return {
+        ...row,
+        nextRetryAt: row.nextRetryAt.toISOString(),
+        createdAt: row.createdAt.toISOString(),
+      };
+    }
+    const db = readLocalDb();
+    const rec: FailedMessageRecord = {
+      id: crypto.randomUUID(),
+      userId: input.userId,
+      sessionId: input.sessionId,
+      remoteJid: input.remoteJid,
+      content: input.content,
+      errorMessage: input.errorMessage.slice(0, 500),
+      attempts: 1,
+      status: 'pending_retry',
+      nextRetryAt: nextRetryAt.toISOString(),
+      createdAt: new Date().toISOString(),
+    };
+    db.botFailedMessages.push(rec);
+    writeLocalDb(db);
+    return rec;
+  },
+
+  async getFailedMessageById(id: string, userId: string): Promise<FailedMessageRecord | null> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const [row] = await getNeon()
+        .select()
+        .from(schema.botFailedMessages)
+        .where(and(eq(schema.botFailedMessages.id, id), eq(schema.botFailedMessages.userId, userId)))
+        .limit(1);
+      return row
+        ? { ...row, nextRetryAt: row.nextRetryAt.toISOString(), createdAt: row.createdAt.toISOString() }
+        : null;
+    }
+    return readLocalDb().botFailedMessages.find((m) => m.id === id && m.userId === userId) ?? null;
+  },
+
+  async getDueFailedMessages(sessionId: string): Promise<FailedMessageRecord[]> {
+    const now = new Date();
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const rows = await getNeon()
+        .select()
+        .from(schema.botFailedMessages)
+        .where(
+          and(
+            eq(schema.botFailedMessages.sessionId, sessionId),
+            eq(schema.botFailedMessages.status, 'pending_retry'),
+            dSql`${schema.botFailedMessages.attempts} < 4`,
+            dSql`${schema.botFailedMessages.nextRetryAt} <= ${now}`
+          )
+        )
+        .limit(5);
+      return rows.map((r) => ({
+        ...r,
+        nextRetryAt: r.nextRetryAt.toISOString(),
+        createdAt: r.createdAt.toISOString(),
+      }));
+    }
+    const nowMs = now.getTime();
+    return readLocalDb()
+      .botFailedMessages.filter(
+        (m) =>
+          m.sessionId === sessionId &&
+          m.status === 'pending_retry' &&
+          m.attempts < 4 &&
+          Date.parse(m.nextRetryAt) <= nowMs
+      )
+      .slice(0, 5);
+  },
+
+  async updateFailedMessageStatus(
+    id: string,
+    patch: { status: string; attempts?: number; errorMessage?: string; nextRetryAt?: Date }
+  ): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon()
+        .update(schema.botFailedMessages)
+        .set(patch)
+        .where(eq(schema.botFailedMessages.id, id));
+      return;
+    }
+    const db = readLocalDb();
+    const rec = db.botFailedMessages.find((m) => m.id === id);
+    if (!rec) return;
+    rec.status = patch.status;
+    if (patch.attempts !== undefined) rec.attempts = patch.attempts;
+    if (patch.errorMessage !== undefined) rec.errorMessage = patch.errorMessage;
+    if (patch.nextRetryAt) rec.nextRetryAt = patch.nextRetryAt.toISOString();
+    writeLocalDb(db);
   },
 
   async syncEnvAiProviders(): Promise<number> {

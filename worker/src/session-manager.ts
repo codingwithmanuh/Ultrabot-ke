@@ -278,6 +278,8 @@ export class WhatsAppSessionManager {
         const accountMeta = JSON.stringify({
           accountName: sock.user?.name || null,
           accountJid: sock.user?.id || null,
+          authAlert: null,
+          lastDisconnectCode: null,
         });
 
         await this.pool.query(
@@ -318,13 +320,19 @@ export class WhatsAppSessionManager {
 
         if (statusCode === DisconnectReason.loggedOut) {
           await clearAll();
+          const alertMeta = JSON.stringify({
+            lastDisconnectCode: statusCode,
+            lastDisconnectAt: new Date().toISOString(),
+            authAlert: 'logged_out',
+          });
           await this.pool.query(
             `UPDATE bot_connections
              SET status = 'disconnected',
                  last_error = 'WhatsApp device was logged out. Click Connect WhatsApp to link again.',
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
                  updated_at = NOW()
              WHERE session_id = $1`,
-            [params.sessionId]
+            [params.sessionId, alertMeta]
           );
           this.sockets.delete(params.sessionId);
           finishWait({});
@@ -335,29 +343,35 @@ export class WhatsAppSessionManager {
           const strikes = (this.badSessionStrikes.get(params.sessionId) ?? 0) + 1;
           this.badSessionStrikes.set(params.sessionId, strikes);
           if (statusCode === DisconnectReason.badSession && strikes < 3 && state.creds.registered) {
-            // Retry with saved creds before assuming session corruption
             this.stopLocal(params.sessionId);
             await this.pool.query(
               `UPDATE bot_connections SET status = 'reconnecting', last_error = NULL, updated_at = NOW() WHERE session_id = $1`,
               [params.sessionId]
             );
+            const jitterMs = 3500 + Math.floor(Math.random() * 1500);
             const timer = setTimeout(() => {
               this.timers.delete(params.sessionId);
               if (this.manualDisconnects.has(params.sessionId)) return;
               void this.startSession({ ...params, freshAuth: false, waitForCodeMs: 0 }).catch(() => {});
-            }, 4000);
+            }, jitterMs);
             this.timers.set(params.sessionId, timer);
             finishWait({});
             return;
           }
           await clearAll();
+          const alertMeta = JSON.stringify({
+            lastDisconnectCode: statusCode ?? 'bad_session',
+            lastDisconnectAt: new Date().toISOString(),
+            authAlert: 'session_invalid',
+          });
           await this.pool.query(
             `UPDATE bot_connections
              SET status = 'error',
                  last_error = 'WhatsApp session became invalid. Click Connect WhatsApp to pair a fresh device.',
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
                  updated_at = NOW()
              WHERE session_id = $1`,
-            [params.sessionId]
+            [params.sessionId, alertMeta]
           );
           this.sockets.delete(params.sessionId);
           finishWait({});
@@ -366,13 +380,19 @@ export class WhatsAppSessionManager {
 
         if (statusCode === DisconnectReason.connectionReplaced) {
           this.stopLocal(params.sessionId);
+          const alertMeta = JSON.stringify({
+            lastDisconnectCode: statusCode,
+            lastDisconnectAt: new Date().toISOString(),
+            authAlert: 'connection_replaced',
+          });
           await this.pool.query(
             `UPDATE bot_connections
              SET status = 'error',
                  last_error = 'Session replaced by another WhatsApp connection. Click Reconnect or Refresh QR code.',
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
                  updated_at = NOW()
              WHERE session_id = $1`,
-            [params.sessionId]
+            [params.sessionId, alertMeta]
           );
           finishWait({});
           return;
@@ -380,13 +400,19 @@ export class WhatsAppSessionManager {
 
         if (statusCode === DisconnectReason.forbidden) {
           this.stopLocal(params.sessionId);
+          const alertMeta = JSON.stringify({
+            lastDisconnectCode: statusCode,
+            lastDisconnectAt: new Date().toISOString(),
+            authAlert: 'forbidden',
+          });
           await this.pool.query(
             `UPDATE bot_connections
              SET status = 'error',
                  last_error = 'WhatsApp rejected this session (403 Forbidden). Click Connect WhatsApp to link again.',
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
                  updated_at = NOW()
              WHERE session_id = $1`,
-            [params.sessionId]
+            [params.sessionId, alertMeta]
           );
           finishWait({});
           return;
@@ -410,7 +436,7 @@ export class WhatsAppSessionManager {
           return;
         }
 
-        // Always-online persistent recovery for registered sessions on any transient network/stream disconnect
+        // Always-online persistent recovery for registered sessions with jitter
         const attempt = this.reconnectAttempts.get(params.sessionId) ?? 0;
         if (statusCode !== DisconnectReason.restartRequired) {
           this.reconnectAttempts.set(params.sessionId, attempt + 1);
@@ -421,12 +447,13 @@ export class WhatsAppSessionManager {
           [params.sessionId]
         );
 
-        const delayMs =
+        const baseDelayMs =
           statusCode === DisconnectReason.restartRequired
             ? 500
             : attempt < FAST_RECONNECT_ATTEMPTS
               ? Math.min(30_000, 3000 * 2 ** attempt)
               : 60_000;
+        const delayMs = baseDelayMs + Math.floor(Math.random() * 1500);
 
         this.stopLocal(params.sessionId);
         const timer = setTimeout(() => {
@@ -585,14 +612,24 @@ export class WhatsAppSessionManager {
     const trimmed = reply?.trim();
     if (!trimmed) return;
 
-    const sent = await params.sock.sendMessage(params.remoteJid, { text: trimmed });
-    const outId = sent?.key?.id || `out_${Date.now()}`;
-    await this.pool.query(
-      `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
-       VALUES ($1, $2, $3, $4, 'outbound', $5)
-       ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
-      [params.userId, params.sessionId, params.remoteJid, outId, trimmed]
-    );
+    try {
+      const sent = await params.sock.sendMessage(params.remoteJid, { text: trimmed });
+      const outId = sent?.key?.id || `out_${Date.now()}`;
+      await this.pool.query(
+        `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+         VALUES ($1, $2, $3, $4, 'outbound', $5)
+         ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
+        [params.userId, params.sessionId, params.remoteJid, outId, trimmed]
+      );
+    } catch (sendErr) {
+      const errMsg = sendErr instanceof Error ? sendErr.message : 'WhatsApp send interrupted';
+      await this.pool.query(
+        `INSERT INTO bot_failed_messages (user_id, session_id, remote_jid, content, error_message, attempts, status, next_retry_at)
+         VALUES ($1, $2, $3, $4, $5, 1, 'pending_retry', NOW() + interval '20 seconds')`,
+        [params.userId, params.sessionId, params.remoteJid, trimmed, errMsg.slice(0, 500)]
+      );
+      logger.warn({ err: errMsg, sessionId: params.sessionId }, 'Queued outbound reply for automatic retry');
+    }
   }
 
   async sendTextMessage(params: {
@@ -877,6 +914,55 @@ export class WhatsAppSessionManager {
               freshAuth: false,
               waitForCodeMs: 0,
             }).catch(() => {});
+            continue;
+          }
+        }
+
+        // Retry due failed outbound messages safely while connected (bounded to < 4 attempts)
+        const dueRes = await this.pool
+          .query<{ id: string; remote_jid: string; content: string; attempts: number }>(
+            `SELECT id, remote_jid, content, attempts
+             FROM bot_failed_messages
+             WHERE session_id = $1 AND status = 'pending_retry' AND attempts < 4 AND next_retry_at <= NOW()
+             ORDER BY created_at ASC
+             LIMIT 3`,
+            [row.session_id]
+          )
+          .catch(() => ({ rows: [] as Array<{ id: string; remote_jid: string; content: string; attempts: number }> }));
+
+        for (const failed of dueRes.rows) {
+          try {
+            const sent = await sock.sendMessage(failed.remote_jid, { text: failed.content });
+            const outId = sent?.key?.id || `retry_${Date.now()}_${failed.id.slice(0, 6)}`;
+            await this.pool.query(
+              `UPDATE bot_failed_messages SET status = 'sent' WHERE id = $1`,
+              [failed.id]
+            );
+            await this.pool.query(
+              `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+               VALUES ($1, $2, $3, $4, 'outbound', $5)
+               ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING`,
+              [row.user_id, row.session_id, failed.remote_jid, outId, failed.content]
+            );
+          } catch (retryErr) {
+            const nextAttempts = failed.attempts + 1;
+            const nextStatus = nextAttempts >= 4 ? 'failed_permanent' : 'pending_retry';
+            const backoffSec = 30 * 2 ** nextAttempts;
+            await this.pool.query(
+              `UPDATE bot_failed_messages
+               SET attempts = $1,
+                   status = $2,
+                   error_message = $3,
+                   next_retry_at = NOW() + ($4 || ' seconds')::interval
+               WHERE id = $5`,
+              [
+                nextAttempts,
+                nextStatus,
+                (retryErr instanceof Error ? retryErr.message : 'Retry failed').slice(0, 500),
+                String(backoffSec),
+                failed.id,
+              ]
+            );
           }
         }
       }

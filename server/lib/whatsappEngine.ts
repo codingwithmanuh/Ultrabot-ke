@@ -15,7 +15,8 @@ import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import { store } from '../db/store.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
-import { executeBotPipeline } from './botTools.js';
+import { executeBotPipeline, type BotPersonalityConfig } from './botTools.js';
+import { normalizePersonalityStudio } from '../../shared/botTypes.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 const FAST_RECONNECT_ATTEMPTS = 5;
@@ -413,12 +414,13 @@ class EmbeddedWhatsAppEngine {
         }
 
         await store.updateBotConnection(params.userId, { status: 'reconnecting', lastError: null });
-        const delayMs =
+        const baseDelayMs =
           statusCode === DisconnectReason.restartRequired
             ? 500
             : attempt < FAST_RECONNECT_ATTEMPTS
               ? Math.min(30_000, 3000 * 2 ** attempt)
               : 60_000;
+        const delayMs = baseDelayMs + Math.floor(Math.random() * 1500);
 
         this.stopLocal(params.sessionId);
         const timer = setTimeout(() => {
@@ -508,10 +510,11 @@ class EmbeddedWhatsAppEngine {
     extracted: Exclude<ExtractedMessage, { kind: 'ignore' }>;
   }) {
     const isGroup = params.remoteJid.endsWith('@g.us');
-    const [{ personality, subscription }, providers, knowledgeDocs, userMeta] = await Promise.all([
+    const [{ personality, subscription }, providers, knowledgeDocs, knowledgeChunks, userMeta] = await Promise.all([
       store.getBotDashboard(params.userId),
       store.listAiProviders(),
       store.listKnowledgeDocs(params.userId),
+      store.listKnowledgeChunks(params.userId),
       store.getBotUserStatus(params.userId),
     ]);
 
@@ -592,29 +595,47 @@ class EmbeddedWhatsAppEngine {
       params.messageId
     );
 
-    const preferredProviderId = await store.getModelProviderId(personality.modelId);
+    const [preferredProviderId, publicAppUrl] = await Promise.all([
+      store.getModelProviderId(personality.modelId),
+      store.getPublicAppUrl(),
+    ]);
     const result = await executeBotPipeline({
       message: inboundText,
       history,
-      personality,
+      personality: {
+        ...(personality as unknown as BotPersonalityConfig),
+        personalityStudio: normalizePersonalityStudio(personality.personalityStudio),
+      },
       knowledgeDocs,
+      knowledgeChunks,
       providers,
       preferredProviderId,
+      appUrl: publicAppUrl,
     });
 
     const finalReply = result.reply?.trim();
     if (!finalReply) return;
 
-    const sent = await params.sock.sendMessage(params.remoteJid, { text: finalReply });
-    const outId = sent?.key?.id || `out_${Date.now()}`;
-    await store.saveBotMessageIfNew({
-      userId: params.userId,
-      sessionId: params.sessionId,
-      remoteJid: params.remoteJid,
-      waMessageId: outId,
-      direction: 'outbound',
-      content: finalReply,
-    });
+    try {
+      const sent = await params.sock.sendMessage(params.remoteJid, { text: finalReply });
+      const outId = sent?.key?.id || `out_${Date.now()}`;
+      await store.saveBotMessageIfNew({
+        userId: params.userId,
+        sessionId: params.sessionId,
+        remoteJid: params.remoteJid,
+        waMessageId: outId,
+        direction: 'outbound',
+        content: finalReply,
+      });
+    } catch (sendErr) {
+      await store.recordFailedMessage({
+        userId: params.userId,
+        sessionId: params.sessionId,
+        remoteJid: params.remoteJid,
+        content: finalReply,
+        errorMessage: sendErr instanceof Error ? sendErr.message : 'WhatsApp send error',
+      });
+    }
 
     if (result.totalTokens > 0) {
       await store.recordAiUsage({
@@ -803,6 +824,32 @@ class EmbeddedWhatsAppEngine {
               method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
               phoneNumber: s.phoneNumber ?? undefined,
             }).catch(() => {});
+            continue;
+          }
+        }
+
+        const dueFailed = await store.getDueFailedMessages(s.sessionId).catch(() => []);
+        for (const failed of dueFailed) {
+          try {
+            const sent = await sock.sendMessage(failed.remoteJid, { text: failed.content });
+            const outId = sent?.key?.id || `retry_${Date.now()}_${failed.id.slice(0, 6)}`;
+            await store.updateFailedMessageStatus(failed.id, { status: 'sent' });
+            await store.saveBotMessageIfNew({
+              userId: s.userId,
+              sessionId: s.sessionId,
+              remoteJid: failed.remoteJid,
+              waMessageId: outId,
+              direction: 'outbound',
+              content: failed.content,
+            });
+          } catch (retryErr) {
+            const nextAttempts = failed.attempts + 1;
+            await store.updateFailedMessageStatus(failed.id, {
+              attempts: nextAttempts,
+              status: nextAttempts >= 4 ? 'failed_permanent' : 'pending_retry',
+              errorMessage: (retryErr instanceof Error ? retryErr.message : 'Retry failed').slice(0, 500),
+              nextRetryAt: new Date(Date.now() + 30_000 * 2 ** nextAttempts),
+            });
           }
         }
       }

@@ -125,6 +125,7 @@ export const botPersonalities = pgTable('bot_personalities', {
   emergencyStop: boolean('emergency_stop').notNull().default(false),
   maxHistoryMessages: integer('max_history_messages').notNull().default(12),
   modelId: text('model_id'),
+  personalityStudio: jsonb('personality_studio').$type<Record<string, unknown>>().default({}).notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -136,11 +137,89 @@ export const botKnowledgeDocs = pgTable(
     title: text('title').notNull(),
     fileName: text('file_name').notNull(),
     docType: text('doc_type').notNull().default('text'),
+    sourceType: text('source_type').notNull().default('file'),
+    collection: text('collection').notNull().default('General'),
+    status: text('status').notNull().default('ready'),
+    fileSizeBytes: integer('file_size_bytes').notNull().default(0),
+    pageCount: integer('page_count').notNull().default(1),
+    chunkCount: integer('chunk_count').notNull().default(0),
     charCount: integer('char_count').notNull().default(0),
     contentText: text('content_text').notNull(),
+    fileBlobBase64: text('file_blob_base64'),
+    errorMessage: text('error_message'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [index('idx_bot_knowledge_user').on(t.userId, t.createdAt)]
+);
+
+export const botKnowledgeChunks = pgTable(
+  'bot_knowledge_chunks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    docId: uuid('doc_id').notNull().references(() => botKnowledgeDocs.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    chunkIndex: integer('chunk_index').notNull(),
+    pageNumber: integer('page_number').notNull().default(1),
+    collection: text('collection').notNull().default('General'),
+    content: text('content').notNull(),
+    keywords: text('keywords').notNull().default(''),
+    tokenEstimate: integer('token_estimate').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index('idx_bot_chunks_doc').on(t.docId, t.chunkIndex),
+    index('idx_bot_chunks_user').on(t.userId, t.collection),
+  ]
+);
+
+export const botTrainingEvents = pgTable(
+  'bot_training_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    mode: text('mode').notNull().default('training'),
+    role: text('role').notNull(),
+    content: text('content').notNull(),
+    proposedPatch: jsonb('proposed_patch').$type<Record<string, unknown> | null>(),
+    previousSnapshot: jsonb('previous_snapshot').$type<Record<string, unknown> | null>(),
+    status: text('status').notNull().default('logged'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('idx_bot_training_events_user').on(t.userId, t.mode, t.createdAt)]
+);
+
+export const botPersonalityVersions = pgTable(
+  'bot_personality_versions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    label: text('label').notNull(),
+    snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('idx_bot_versions_user').on(t.userId, t.createdAt)]
+);
+
+export const botFailedMessages = pgTable(
+  'bot_failed_messages',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').notNull(),
+    remoteJid: text('remote_jid').notNull(),
+    content: text('content').notNull(),
+    errorMessage: text('error_message').notNull(),
+    attempts: integer('attempts').notNull().default(1),
+    status: text('status').notNull().default('pending_retry'),
+    nextRetryAt: timestamp('next_retry_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index('idx_bot_failed_msgs_retry').on(t.status, t.nextRetryAt),
+    index('idx_bot_failed_msgs_user').on(t.userId, t.createdAt),
+  ]
 );
 
 export const botMessages = pgTable(
