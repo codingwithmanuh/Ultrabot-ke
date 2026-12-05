@@ -191,43 +191,43 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
 
   return (
     <div className="space-y-5">
-      <section className="neon-glow-card rounded-2xl p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+      <section className="neon-glow-card rounded-2xl p-4 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-black/50">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-black/50">
               <MessageSquare className={`h-5 w-5 ${isConnected ? 'text-[#00FF88]' : 'text-zinc-400'}`} />
             </div>
             <div>
-              <h2 className="font-display text-base font-semibold text-white">Connect Your WhatsApp Bot</h2>
-              <p className="font-mono text-xs text-zinc-400">
+              <h2 className="font-display text-lg font-semibold text-white">Connect Your WhatsApp Bot</h2>
+              <p className="font-mono text-xs sm:text-sm text-zinc-400">
                 {wa?.phoneNumber
                   ? `Linked Account: ${wa.accountName ? `${wa.accountName} · ` : ''}+${wa.phoneNumber}`
-                  : 'Link your WhatsApp account via QR scan or phone number'}
+                  : 'Link once via QR scan or phone number — stays online 24/7'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             {wa?.engineMode && (
-              <span className="hidden rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-zinc-400 sm:inline">
+              <span className="hidden rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-xs text-zinc-300 sm:inline">
                 {wa.engineMode === 'external'
-                  ? 'External Worker'
+                  ? '24/7 Cloud Worker'
                   : wa.engineMode === 'worker_queue'
-                    ? 'Worker Synced'
+                    ? '24/7 Worker Synced'
                     : wa.engineMode === 'worker_required'
-                      ? 'Worker Offline'
-                      : 'Built-In Worker'}
+                      ? 'Worker Standby'
+                      : 'Always-Online Worker'}
               </span>
             )}
             <button
               type="button"
               onClick={() => void loadState()}
               aria-label="Refresh connection status"
-              className="rounded-lg border border-white/10 bg-white/[0.04] p-2 text-zinc-400 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88]"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-zinc-300 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88]"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-4 w-4" />
             </button>
-            <div className={`inline-flex items-center gap-1.5 text-xs font-semibold ${statusMeta.toneClass}`}>
+            <div className={`inline-flex items-center gap-1.5 text-sm font-semibold ${statusMeta.toneClass}`}>
               {isConnected ? (
                 <CheckCircle2 className="h-4 w-4" />
               ) : statusMeta.spinning ? (
@@ -260,32 +260,36 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
 
         {isConnected ? (
           <div className="mt-5 space-y-5">
+            <div className="rounded-xl border border-[#00FF88]/30 bg-[#00FF88]/10 px-4 py-3 text-sm text-[#00FF88]">
+              Always Online 24/7 — Your WhatsApp bot stays connected and keeps replying automatically even if your
+              phone, app, or browser goes offline.
+            </div>
             <div className="grid grid-cols-1 gap-4 border-b border-white/10 pb-5 sm:grid-cols-4">
               <div>
                 <p className="text-xs text-zinc-400">WhatsApp Account</p>
-                <p className="mt-1 text-sm font-medium text-white">
+                <p className="mt-1 text-base font-medium text-white">
                   {wa?.accountName || (wa?.phoneNumber ? `+${wa.phoneNumber}` : 'Linked Device')}
                 </p>
                 {wa?.phoneNumber && (
-                  <p className="font-mono text-[11px] text-zinc-400">+{wa.phoneNumber}</p>
+                  <p className="font-mono text-xs text-zinc-400">+{wa.phoneNumber}</p>
                 )}
               </div>
               <div>
                 <p className="text-xs text-zinc-400">Connection Method</p>
-                <p className="mt-1 text-sm font-medium text-white">
+                <p className="mt-1 text-base font-medium text-white">
                   {wa?.connectionMethod === 'qr' ? 'QR Code Link' : 'Phone Number Pairing'}
                 </p>
               </div>
               <div>
                 <p className="text-xs text-zinc-400">Last Connected</p>
-                <p className="mt-1 font-mono text-xs tabular-nums text-zinc-200">
+                <p className="mt-1 font-mono text-xs sm:text-sm tabular-nums text-zinc-200">
                   {wa?.lastConnectedAt ? new Date(wa.lastConnectedAt).toLocaleString() : '—'}
                 </p>
               </div>
               <div>
                 <p className="text-xs text-zinc-400">Last Activity</p>
-                <p className="mt-1 font-mono text-xs tabular-nums text-[#00FF88]">
-                  {wa?.lastActivityAt ? new Date(wa.lastActivityAt).toLocaleString() : 'Online and ready'}
+                <p className="mt-1 font-mono text-xs sm:text-sm tabular-nums text-[#00FF88]">
+                  {wa?.lastActivityAt ? new Date(wa.lastActivityAt).toLocaleString() : 'Online and ready 24/7'}
                 </p>
               </div>
             </div>
@@ -477,24 +481,24 @@ export default function WhatsAppConnectCard({ onConnectedChange }: { onConnected
       </section>
 
       {/* Step-by-step Help Guide */}
-      <div className="glass-card rounded-2xl p-5 text-xs text-zinc-400">
+      <div className="glass-card rounded-2xl p-4 sm:p-5 text-sm text-zinc-400">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="flex items-center gap-1.5 font-semibold text-white">
-            <HelpCircle className="h-3.5 w-3.5 text-[#00FF88]" /> Quick Linking Tips
+            <HelpCircle className="h-4 w-4 text-[#00FF88]" /> Quick Linking Tips
           </p>
           <a
             href={WHATSAPP_HELP_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-[#00FF88] hover:underline"
+            className="inline-flex items-center gap-1.5 text-sm text-[#00FF88] hover:underline"
           >
-            <MessageCircle className="h-3.5 w-3.5" /> Need live help? (+254 746 100 508)
+            <MessageCircle className="h-4 w-4" /> Need live help? (+254 746 100 508)
           </a>
         </div>
-        <ol className="mt-2.5 grid gap-2 sm:grid-cols-3">
+        <ol className="mt-3 grid gap-2.5 text-sm sm:grid-cols-3">
           <li>1. Click Connect WhatsApp to generate a live QR code (or switch to Phone Number pairing).</li>
           <li>2. On your phone open WhatsApp → Settings → Linked Devices → Link a Device.</li>
-          <li>3. Scan the QR code. Once Linked, your 48-hour free trial activates and your bot replies 24/7.</li>
+          <li>3. Scan the QR code. Your Free Plan is active from signup and your bot stays online 24/7 even when your phone goes offline.</li>
         </ol>
       </div>
     </div>

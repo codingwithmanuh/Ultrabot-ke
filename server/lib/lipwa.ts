@@ -90,7 +90,7 @@ export async function sendLipwaStkPush(
   };
   const pushId = body.id || body.CheckoutRequestID || body.data?.id || body.data?.CheckoutRequestID;
   if (!res.ok || !pushId) {
-    throw new Error(`Lipwa STK push rejected (${res.status}): ${body.message || 'Check channel & phone'}`);
+    throw new Error(`Lipwa M-Pesa checkout rejected (${res.status}): ${body.message || 'Check channel & phone'}`);
   }
   return pushId;
 }

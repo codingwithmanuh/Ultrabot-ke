@@ -116,6 +116,22 @@ async function executeWorkerJob(
     return;
   }
 
+  if (job.type === 'WA_PAUSE' && manager) {
+    try {
+      const sessionId = String(job.payload.sessionId || '');
+      const userId = job.payload.userId ? String(job.payload.userId) : undefined;
+      const reason = job.payload.reason ? String(job.payload.reason) : 'Account suspended by administrator';
+      await manager.pauseSession(sessionId, reason, userId);
+      await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+    } catch (err) {
+      await pool.query(`UPDATE worker_jobs SET status = 'failed', last_error = $1 WHERE id = $2`, [
+        err instanceof Error ? err.message : 'WhatsApp pause failed',
+        job.id,
+      ]);
+    }
+    return;
+  }
+
   if (job.type === 'WA_SEND_MESSAGE' && manager) {
     try {
       await manager.sendTextMessage({
@@ -155,21 +171,30 @@ async function executeWorkerJob(
       startedAtMs: string;
     };
     const startedAt = Number(p.startedAtMs);
-    const deadline = startedAt + 80_000;
+    const deadline = startedAt + 120_000;
     const wantPhone = normPhone(p.phone);
     const needle = p.pushId.replace(/^ws_CO_/, '');
     let matched: any = null;
 
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 3000));
+      const payCheck = await pool.query<{ status: string }>(`SELECT status FROM payments WHERE id = $1 LIMIT 1`, [
+        p.paymentId,
+      ]);
+      if (payCheck.rows[0]?.status === 'CONFIRMED') {
+        await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
+        return;
+      }
+
       const txs = await fetchTransactions(creds).catch(() => []);
       matched = txs.find((t) => {
         const when = Date.parse(t.payment_date);
-        if (!Number.isFinite(when) || when < startedAt) return false;
+        if (!Number.isFinite(when) || when < startedAt - 15_000) return false;
         if (normPhone(t.phone) !== wantPhone) return false;
         if (Number(t.amount) !== Number(p.amountKes)) return false;
-        if (t.transaction_type !== 'Credit') return false;
-        if (needle && !String(t.reference || '').includes(needle)) return false;
+        if (t.transaction_type && t.transaction_type !== 'Credit') return false;
+        const ref = String(t.reference || '');
+        if (needle && ref && !ref.includes(needle)) return false;
         return Boolean(t.receipt_number);
       });
       if (matched) break;
@@ -180,18 +205,59 @@ async function executeWorkerJob(
         matched.receipt_number,
       ]);
       if (dup.rowCount === 0) {
-        await pool.query(
+        const updated = await pool.query(
           `UPDATE payments SET status = 'CONFIRMED', receipt_number = $1, raw_response = $2, confirmed_at = NOW()
-           WHERE id = $3 AND status = 'PENDING'`,
+           WHERE id = $3 AND status <> 'CONFIRMED'
+           RETURNING id`,
           [matched.receipt_number, JSON.stringify(matched), p.paymentId]
         );
-        await pool.query(
-          `UPDATE subscriptions
-           SET plan_id = $1, status = 'active', current_period_start = NOW(),
-               current_period_end = NOW() + ($2 || ' days')::interval, updated_at = NOW()
-           WHERE user_id = $3`,
-          [p.planId, String(p.durationDays || 30), p.userId]
-        );
+        if ((updated.rowCount ?? 0) > 0) {
+          const days = Math.max(1, Number(p.durationDays || 30));
+          await pool.query(
+            `INSERT INTO subscriptions (user_id, plan_id, status, current_period_start, current_period_end, updated_at)
+             VALUES ($1, $2, 'active', NOW(), NOW() + ($3 || ' days')::interval, NOW())
+             ON CONFLICT (user_id) DO UPDATE
+             SET plan_id = EXCLUDED.plan_id,
+                 status = 'active',
+                 current_period_start = EXCLUDED.current_period_start,
+                 current_period_end = EXCLUDED.current_period_end,
+                 updated_at = NOW()`,
+            [p.userId, p.planId, String(days)]
+          );
+
+          // Automatically reconnect the user's linked WhatsApp bot if their account is active and creds exist
+          if (manager) {
+            const botRes = await pool.query<{
+              session_id: string;
+              status: string;
+              connection_method: 'pairing_code' | 'qr' | null;
+              phone_number: string | null;
+              has_creds: boolean;
+              user_status: string;
+            }>(
+              `SELECT bc.session_id, bc.status, bc.connection_method, bc.phone_number,
+                      (bc.encrypted_creds IS NOT NULL) AS has_creds, u.status AS user_status
+               FROM bot_connections bc
+               INNER JOIN users u ON u.id = bc.user_id
+               WHERE bc.user_id = $1
+               LIMIT 1`,
+              [p.userId]
+            );
+            const bc = botRes.rows[0];
+            if (bc && bc.user_status === 'active' && bc.has_creds && bc.status !== 'connected') {
+              void manager
+                .startSession({
+                  userId: p.userId,
+                  sessionId: bc.session_id,
+                  method: bc.connection_method === 'qr' ? 'qr' : 'pairing_code',
+                  phoneNumber: bc.phone_number ?? undefined,
+                  freshAuth: false,
+                  waitForCodeMs: 0,
+                })
+                .catch(() => {});
+            }
+          }
+        }
       }
       await pool.query(`UPDATE worker_jobs SET status = 'completed' WHERE id = $1`, [job.id]);
     } else {
@@ -199,7 +265,7 @@ async function executeWorkerJob(
         p.paymentId,
       ]);
       await pool.query(
-        `UPDATE worker_jobs SET status = 'failed', last_error = 'STK confirmation timed out' WHERE id = $1`,
+        `UPDATE worker_jobs SET status = 'failed', last_error = 'M-Pesa payment confirmation timed out' WHERE id = $1`,
         [job.id]
       );
     }
@@ -215,6 +281,15 @@ export function startJobPoller(pool: Pool, manager?: WhatsAppSessionManager) {
     const claimedJobs: Array<{ id: string; type: string; payload: Record<string, unknown> }> = [];
     try {
       await client.query('BEGIN');
+      // Reclaim jobs left mid-processing across worker crashes/restarts
+      await client.query(
+        `UPDATE worker_jobs
+         SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+             locked_at = NULL,
+             last_error = CASE WHEN attempts >= max_attempts THEN 'Worker restarted before job finished' ELSE last_error END
+         WHERE status = 'processing' AND locked_at < NOW() - interval '90 seconds'`
+      );
+
       const claimed = await client.query<{
         id: string;
         type: string;

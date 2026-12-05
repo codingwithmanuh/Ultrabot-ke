@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowLeft, HelpCircle, MessageCircle } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
+import TextSizeControl from './TextSizeControl';
 import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
 
 export interface SessionUser {
@@ -60,32 +61,35 @@ export default function AuthView({ mode, onSwitchMode, onSuccess }: AuthViewProp
       />
 
       <div className="relative z-10 mx-auto w-full max-w-md space-y-5">
-        <button
-          type="button"
-          onClick={() => onSwitchMode('landing')}
-          className="inline-flex items-center gap-2 text-xs text-zinc-400 transition-colors hover:text-[#00FF88]"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" /> Back to Ultimate Bot
-        </button>
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onSwitchMode('landing')}
+            className="inline-flex min-h-[40px] items-center gap-2 text-sm text-zinc-300 transition-colors hover:text-[#00FF88]"
+          >
+            <ArrowLeft className="h-4 w-4" /> Back to Ultimate Bot
+          </button>
+          <TextSizeControl compact />
+        </div>
 
-        <div className="neon-glow-card rounded-2xl p-8">
+        <div className="neon-glow-card rounded-2xl p-6 sm:p-8">
           <div className="mb-6 flex items-center gap-3.5">
-            <img src="/icon.svg" alt="Ultimate Bot" className="h-10 w-10 rounded-xl" />
+            <img src="/icon.svg" alt="Ultimate Bot" className="h-11 w-11 rounded-xl" />
             <div>
-              <h1 className="font-display text-lg font-semibold text-white">
+              <h1 className="font-display text-xl font-semibold text-white">
                 {mode === 'register' ? 'Create Your Bot Account' : 'Sign In to Ultimate Bot'}
               </h1>
-              <p className="text-xs text-zinc-400">
+              <p className="text-sm text-zinc-400">
                 {mode === 'register'
-                  ? 'Phone number and password only · Takes 10 seconds'
-                  : 'Enter your phone number and password to open your bot'}
+                  ? 'Free plan included · Phone & password only'
+                  : 'Enter your phone number and password'}
               </p>
             </div>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+              <label className="mb-1.5 block text-sm font-medium text-zinc-300">
                 Phone Number (with country code)
               </label>
               <input
@@ -94,12 +98,12 @@ export default function AuthView({ mode, onSwitchMode, onSuccess }: AuthViewProp
                 placeholder="e.g. 0712345678 or 254712345678"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
-                className="glass-input w-full rounded-xl px-4 py-3 font-mono text-sm text-white placeholder:text-zinc-600"
+                className="glass-input w-full rounded-xl px-4 py-3 font-mono text-base text-white placeholder:text-zinc-600"
               />
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-300">Password</label>
+              <label className="mb-1.5 block text-sm font-medium text-zinc-300">Password</label>
               <input
                 type="password"
                 required
@@ -107,12 +111,12 @@ export default function AuthView({ mode, onSwitchMode, onSuccess }: AuthViewProp
                 placeholder="Minimum 6 characters"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="glass-input w-full rounded-xl px-4 py-3 text-sm text-white placeholder:text-zinc-600"
+                className="glass-input w-full rounded-xl px-4 py-3 text-base text-white placeholder:text-zinc-600"
               />
             </div>
 
             {error && (
-              <p className="rounded-xl border border-red-900/60 bg-red-950/35 px-3.5 py-2.5 text-xs text-red-400">
+              <p className="rounded-xl border border-red-900/60 bg-red-950/35 px-3.5 py-2.5 text-sm text-red-400">
                 {error}
               </p>
             )}
@@ -120,17 +124,17 @@ export default function AuthView({ mode, onSwitchMode, onSuccess }: AuthViewProp
             <button
               type="submit"
               disabled={loading}
-              className="neon-glow-btn w-full rounded-xl bg-[#00FF88] py-3 text-sm font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="neon-glow-btn min-h-[48px] w-full rounded-xl bg-[#00FF88] py-3 text-base font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {loading
                 ? 'Opening Workspace...'
                 : mode === 'register'
-                  ? 'Create Account & Continue'
+                  ? 'Create Free Account'
                   : 'Sign In'}
             </button>
           </form>
 
-          <div className="mt-5 flex items-center justify-between border-t border-white/10 pt-4 text-xs text-zinc-400">
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-4 text-sm text-zinc-400">
             <span>
               {mode === 'register' ? 'Already have an account?' : 'New to Ultimate Bot?'}{' '}
               <button
@@ -146,21 +150,21 @@ export default function AuthView({ mode, onSwitchMode, onSuccess }: AuthViewProp
               href="https://wa.me/254746100508?text=Hello%20Ultimate%20Bot%20Support%2C%20I%20need%20help%20signing%20in."
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-zinc-400 transition-colors hover:text-[#00FF88]"
+              className="inline-flex items-center gap-1.5 text-zinc-300 transition-colors hover:text-[#00FF88]"
             >
-              <MessageCircle className="h-3.5 w-3.5" /> Help
+              <MessageCircle className="h-4 w-4" /> Help
             </a>
           </div>
         </div>
 
-        <div className="glass-card rounded-2xl p-4 text-xs text-zinc-400">
+        <div className="glass-card rounded-2xl p-4 text-sm text-zinc-300">
           <p className="flex items-center gap-1.5 font-semibold text-white">
-            <HelpCircle className="h-3.5 w-3.5 text-[#00FF88]" /> Quick Signup Guide
+            <HelpCircle className="h-4 w-4 text-[#00FF88]" /> Quick Signup Guide
           </p>
-          <p className="mt-1.5 leading-relaxed">
+          <p className="mt-1.5 leading-relaxed text-zinc-400">
             No email needed. Enter your mobile number (such as <span className="font-mono text-zinc-200">0712345678</span>{' '}
-            or <span className="font-mono text-zinc-200">254712345678</span>) and a password. Once inside, link your
-            WhatsApp to unlock your 48-hour free trial.
+            or <span className="font-mono text-zinc-200">254712345678</span>) and a password. Your Free Plan starts
+            immediately, and your WhatsApp bot stays online 24/7 even when your phone or browser goes offline.
           </p>
         </div>
       </div>

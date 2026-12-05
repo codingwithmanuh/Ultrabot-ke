@@ -15,9 +15,9 @@ If QR or pairing-code linking succeeds (or shows connected) but sending a messag
 
 Check these 5 exact requirements in your worker:
 
-1. **Missing or stale `worker_heartbeat` (45-second TTL):**
+1. **Missing or stale `worker_heartbeat` (90-second TTL):**
    - The web app checks `system_settings` where `key = 'worker_heartbeat'`.
-   - If `lastSeenAt` is missing or **older than 45 seconds**, `heartbeat.alive` becomes `false`.
+   - If `lastSeenAt` is missing or **older than 90 seconds**, `heartbeat.alive` becomes `false`.
    - **Fix:** Write `worker_heartbeat` immediately on boot and refresh it **every 15 seconds**.
 2. **Missing `POST /internal/whatsapp/send` or `WA_SEND_MESSAGE` job handler:**
    - A worker that only implements connect/disconnect will link WhatsApp, then fail whenever the dashboard sends a message (`POST /api/messages/send`) or polls queued sends.
@@ -92,8 +92,8 @@ Verification rules:
 The web app selects how to talk to the worker automatically via `getWhatsAppEngineMode()` (`server/lib/workerClient.ts`):
 
 1. **`external` mode:** `WHATSAPP_WORKER_URL` or `system_settings['worker_config'].url` is set and `GET <url>/health` returns HTTP `200` within `3.5s`. Calls go directly to `POST /internal/whatsapp/*` over HTTPS.
-2. **`worker_queue` mode:** Direct HTTP is unreachable/unconfigured (or worker has no public URL), **and** `system_settings['worker_heartbeat'].lastSeenAt` is `< 45s` old. Web app enqueues jobs into `worker_jobs` and polls completion/connection updates in PostgreSQL.
-3. **`worker_required` mode (Vercel only):** No reachable URL and heartbeat is missing/stale (`>= 45s`). UI blocks actions and displays the persistent worker setup prompt.
+2. **`worker_queue` mode:** Direct HTTP is unreachable/unconfigured (or worker has no public URL), **and** `system_settings['worker_heartbeat'].lastSeenAt` is `< 90s` old. Web app enqueues jobs into `worker_jobs` and polls completion/connection updates in PostgreSQL.
+3. **`worker_required` mode (Vercel only):** No reachable URL and heartbeat is missing/stale (`>= 90s`). UI blocks actions and displays the persistent worker setup prompt.
 4. **`built-in` mode (non-Vercel local Node only):** Only used when neither `worker_config.url` nor a live `worker_heartbeat` exists—never run local sockets simultaneously with an external worker or Baileys will throw `connectionReplaced (440)`.
 
 ### Required `system_settings` Keys Maintained by Worker
@@ -202,7 +202,7 @@ Execute each claimed job asynchronously (`void executeWorkerJob(...)`) and set `
      - `connectionReplaced (440)` → close local socket WITHOUT wiping DB creds, set `status = 'error'` (*"Session replaced by another WhatsApp connection..."*).
      - Unregistered QR timeout (`!state.creds.registered && (timedOut || /qr refs/i)`) → close local socket, clear QR/pairing codes, set `status = 'error'`.
      - `restartRequired (515)` → set `status = 'reconnecting'` and reconnect in `500ms` without incrementing retry count.
-     - Other disconnects → up to `5` retries with exponential backoff `Math.min(30_000, 3000 * 2 ** attempt)`, `status = 'reconnecting'`, then `status = 'error'` after 5 failures.
+     - Other transient disconnects → fast exponential backoff (`3s, 6s, 12s, 24s, 30s`) then steady `60s` persistent retries while staying in `status = 'reconnecting'` so bots never permanently drop offline. Run a 45s watchdog loop to restore any missing `connected`/`reconnecting` sockets and refresh presence keepalive.
 
 ---
 

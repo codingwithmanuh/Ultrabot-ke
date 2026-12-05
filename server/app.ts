@@ -93,12 +93,9 @@ function verifyMutationHeader(req: Request, res: Response, next: NextFunction) {
 export async function createApp() {
   await store.init();
 
-  // Automatically restore connected WhatsApp bots only when running standalone without an external /worker
-  const [workerUrlOnBoot, heartbeatOnBoot] = await Promise.all([
-    store.getWorkerUrl(),
-    store.getWorkerHeartbeat(),
-  ]);
-  if (!process.env.VERCEL && !workerUrlOnBoot && !heartbeatOnBoot.alive) {
+  // Automatically restore connected WhatsApp bots only when running standalone without a live external /worker
+  const engineOnBoot = await getWhatsAppEngineMode();
+  if (engineOnBoot.mode === 'built-in') {
     import('./lib/whatsappEngine.js')
       .then(({ embeddedWhatsAppEngine }) => embeddedWhatsAppEngine.restoreOnBoot())
       .catch((err) => console.error('[Ultimate Bot] Engine boot warning:', err));
@@ -128,6 +125,24 @@ export async function createApp() {
       });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Health error' });
+    }
+  });
+
+  // Lightweight always-online keepalive endpoint for uptime monitors (keeps Neon & /worker warm 24/7)
+  app.get('/api/keepalive', async (_req, res) => {
+    try {
+      await store.healthPing();
+      const engine = await getWhatsAppEngineMode();
+      res.json({
+        ok: true,
+        alwaysOnline: true,
+        workerMode: engine.mode,
+        workerReady: engine.ready,
+        activeSockets: engine.activeSockets,
+        lastHeartbeatAt: engine.lastHeartbeatAt,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Keepalive error' });
     }
   });
 
@@ -509,7 +524,7 @@ export async function createApp() {
       }
 
       const conn = await store.getOrCreateBotConnection(user.id);
-      if (conn.status !== 'connected') {
+      if (conn.status !== 'connected' && conn.status !== 'reconnecting') {
         res.status(409).json({ error: 'Connect your WhatsApp bot first before sending messages.' });
         return;
       }
@@ -893,8 +908,35 @@ export async function createApp() {
 
   const initiatePaySchema = z.object({
     planId: z.string().min(1),
-    phone: z.string().trim().min(9).max(15),
+    phone: z.string().trim().optional().default(''),
   });
+
+  async function syncUserBotConnectionAfterActivation(userId: string): Promise<boolean> {
+    try {
+      const userMeta = await store.getBotUserStatus(userId);
+      if (!userMeta || userMeta.status !== 'active') return false;
+
+      const conn = await store.getOrCreateBotConnection(userId);
+      if (conn.status === 'connected') return true;
+
+      const hasCreds = Boolean(await store.getWaCreds(conn.sessionId));
+      if (!hasCreds) return false;
+
+      if (!(await isWorkerConfigured())) return false;
+
+      await store.updateBotConnection(userId, { status: 'reconnecting', lastError: null });
+      await callWorker('/internal/whatsapp/reconnect', {
+        userId,
+        sessionId: conn.sessionId,
+        method: conn.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+        phoneNumber: conn.phoneNumber || undefined,
+        freshAuth: false,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   app.post('/api/payments/initiate', rateLimit('pay-init', 12, 60_000), async (req, res) => {
     try {
@@ -902,7 +944,39 @@ export async function createApp() {
       if (!user) return;
       const parsed = initiatePaySchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Enter a valid M-Pesa phone number and select a plan' });
+        res.status(400).json({ error: 'Select a valid subscription plan' });
+        return;
+      }
+
+      const plan = await store.getPlanById(parsed.data.planId);
+      if (!plan || !plan.active) {
+        res.status(404).json({ error: 'Subscription plan not found' });
+        return;
+      }
+
+      if (plan.priceKes <= 0) {
+        await store.activateFreePlanForUser(user.id, plan.id, plan.durationDays);
+        const botReconnected = await syncUserBotConnectionAfterActivation(user.id);
+        await store.logAudit({
+          actorUserId: user.id,
+          action: 'subscription.free_activated',
+          targetType: 'subscription',
+          targetId: plan.id,
+          metadata: { planName: plan.name, botReconnected },
+        });
+        res.json({
+          ok: true,
+          freeActivated: true,
+          botReconnected,
+          message: botReconnected
+            ? `${plan.name} activated immediately and your WhatsApp bot is online!`
+            : `${plan.name} activated immediately!`,
+        });
+        return;
+      }
+
+      if (parsed.data.phone.length < 9 || parsed.data.phone.length > 15) {
+        res.status(400).json({ error: 'Enter a valid M-Pesa phone number to pay and get reconnected instantly' });
         return;
       }
 
@@ -911,12 +985,6 @@ export async function createApp() {
         res.status(503).json({
           error: 'M-Pesa checkout is currently being configured. Need help? Message +254 746 100 508 on WhatsApp.',
         });
-        return;
-      }
-
-      const plan = await store.getPlanById(parsed.data.planId);
-      if (!plan || !plan.active) {
-        res.status(404).json({ error: 'Subscription plan not found' });
         return;
       }
 
@@ -958,43 +1026,60 @@ export async function createApp() {
         return;
       }
 
+      let botReconnected = false;
       const lipwaCreds = await store.getLipwaCredentials();
-      if (payment.status === 'PENDING' && payment.pushId && lipwaCreds) {
+      if (
+        (payment.status === 'PENDING' || payment.status === 'TIMEOUT') &&
+        payment.pushId &&
+        lipwaCreds
+      ) {
         const startedMs = Number(payment.startedAtMs);
-        if (Date.now() - startedMs > 90_000) {
+        let settledNow = false;
+        try {
+          const txs = await fetchLipwaTransactions(lipwaCreds);
+          const match = matchLipwaTransaction(txs, {
+            phone: payment.phone,
+            expectedAmount: payment.amountKes,
+            pushId: payment.pushId,
+            startedAtMs: startedMs,
+          });
+          if (match?.receipt_number) {
+            const plan = await store.getPlanById(payment.planId);
+            const confirmed = await store.confirmPaymentAndActivateSub({
+              paymentId: payment.id,
+              userId: user.id,
+              planId: payment.planId,
+              durationDays: plan?.durationDays ?? 30,
+              receiptNumber: match.receipt_number,
+              rawResponse: match as unknown as Record<string, unknown>,
+            });
+            if (confirmed) {
+              settledNow = true;
+              payment.status = 'CONFIRMED';
+              payment.receiptNumber = match.receipt_number;
+              botReconnected = await syncUserBotConnectionAfterActivation(user.id);
+              await store.logAudit({
+                actorUserId: user.id,
+                action: 'payment.auto_confirmed',
+                targetType: 'payment',
+                targetId: payment.id,
+                metadata: { receiptNumber: match.receipt_number, botReconnected },
+              });
+            }
+          }
+        } catch {
+          // Keep current state while Safaricom / Lipwa settles
+        }
+
+        if (!settledNow && payment.status === 'PENDING' && Date.now() - startedMs > 120_000) {
           await store.markPaymentTimedOut(payment.id);
           payment.status = 'TIMEOUT';
-        } else {
-          try {
-            const txs = await fetchLipwaTransactions(lipwaCreds);
-            const match = matchLipwaTransaction(txs, {
-              phone: payment.phone,
-              expectedAmount: payment.amountKes,
-              pushId: payment.pushId,
-              startedAtMs: startedMs,
-            });
-            if (match?.receipt_number) {
-              const plan = await store.getPlanById(payment.planId);
-              const confirmed = await store.confirmPaymentAndActivateSub({
-                paymentId: payment.id,
-                userId: user.id,
-                planId: payment.planId,
-                durationDays: plan?.durationDays ?? 30,
-                receiptNumber: match.receipt_number,
-                rawResponse: match as unknown as Record<string, unknown>,
-              });
-              if (confirmed) {
-                payment.status = 'CONFIRMED';
-                payment.receiptNumber = match.receipt_number;
-              }
-            }
-          } catch {
-            // Keep PENDING while Safaricom settles
-          }
         }
+      } else if (payment.status === 'CONFIRMED') {
+        botReconnected = await syncUserBotConnectionAfterActivation(user.id);
       }
 
-      res.json({ payment });
+      res.json({ payment, botReconnected });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to check payment' });
     }
@@ -1304,7 +1389,7 @@ export async function createApp() {
       });
       res.json({ ok: true, pushId });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Test STK push failed' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Test M-Pesa prompt failed' });
     }
   });
 
@@ -1515,7 +1600,43 @@ export async function createApp() {
           res.status(400).json({ error: 'Cannot delete the currently active admin account.' });
           return;
         }
+        const conn = await store.getOrCreateBotConnection(act.userId).catch(() => null);
+        if (conn && (await isWorkerConfigured())) {
+          await callWorker('/internal/whatsapp/disconnect', {
+            userId: act.userId,
+            sessionId: conn.sessionId,
+          }).catch(() => {});
+        }
         await store.deleteUser(act.userId);
+      } else if (act.type === 'set_user_status') {
+        if (act.userId === admin.id && act.status === 'suspended') {
+          res.status(400).json({ error: 'Cannot suspend the currently active admin account.' });
+          return;
+        }
+        await store.runAdminAction(act);
+        if (act.status === 'suspended') {
+          await store.deleteUserSessions(act.userId);
+          const conn = await store.getOrCreateBotConnection(act.userId);
+          if (await isWorkerConfigured()) {
+            await callWorker('/internal/whatsapp/pause', {
+              userId: act.userId,
+              sessionId: conn.sessionId,
+              reason: 'Account suspended by administrator',
+            }).catch(() => {});
+          }
+          await store.updateBotConnection(act.userId, {
+            status: 'disconnected',
+            pairingCode: null,
+            qrCode: null,
+            lastError: 'Account suspended by administrator',
+          });
+        } else {
+          await store.updateBotConnection(act.userId, { lastError: null });
+          await syncUserBotConnectionAfterActivation(act.userId);
+        }
+      } else if (act.type === 'assign_plan' || act.type === 'extend_subscription') {
+        await store.runAdminAction(act);
+        await syncUserBotConnectionAfterActivation(act.userId);
       } else {
         await store.runAdminAction(act);
       }

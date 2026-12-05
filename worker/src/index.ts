@@ -66,7 +66,9 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         ok: true,
         service: 'ultimate-bot-worker',
+        alwaysOnline: true,
         activeSessions: manager.activeSocketCount(),
+        uptimeSec: Math.round(process.uptime()),
       })
     );
     return;
@@ -104,6 +106,7 @@ const server = http.createServer(async (req, res) => {
       to?: string;
       text?: string;
       waMessageId?: string;
+      reason?: string;
     };
 
     if (!body.sessionId) {
@@ -171,6 +174,25 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.url === '/internal/whatsapp/pause') {
+      if (body.userId) {
+        const owns = await manager.verifyOwnership(body.userId, body.sessionId);
+        if (!owns) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Session ownership mismatch' }));
+          return;
+        }
+      }
+      await manager.pauseSession(
+        body.sessionId,
+        body.reason || 'Account suspended by administrator',
+        body.userId
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unknown endpoint' }));
   } catch (err) {
@@ -182,6 +204,7 @@ const server = http.createServer(async (req, res) => {
 const port = Number(process.env.PORT || process.env.WORKER_PORT || 4001);
 let stopPoller: (() => void) | null = null;
 let heartbeatTimer: NodeJS.Timeout | null = null;
+let selfKeepAliveTimer: NodeJS.Timeout | null = null;
 
 async function syncWorkerRegistrationAndHeartbeat() {
   const publicUrl = detectWorkerPublicUrl();
@@ -223,25 +246,52 @@ async function syncWorkerRegistrationAndHeartbeat() {
 
   await writeHeartbeat();
   heartbeatTimer = setInterval(() => void writeHeartbeat(), 15_000);
+
+  // Prevent PaaS idle-sleep on Render/Railway/Fly/Koyeb by pinging our public /health endpoint every 4 minutes
+  selfKeepAliveTimer = setInterval(async () => {
+    try {
+      const cfg = await pool
+        .query<{ value: { url?: string } }>(`SELECT value FROM system_settings WHERE key = 'worker_config' LIMIT 1`)
+        .catch(() => ({ rows: [] as Array<{ value: { url?: string } }> }));
+      const targetUrl = publicUrl || (cfg.rows[0]?.value?.url ? String(cfg.rows[0].value.url).replace(/\/$/, '') : '');
+      if (targetUrl) {
+        await fetch(`${targetUrl}/health`, { signal: AbortSignal.timeout(8000) }).catch(() => {});
+      }
+    } catch {
+      // keep alive loop never throws
+    }
+  }, 240_000);
 }
 
 async function boot() {
   await loadOrGenerateWorkerSecrets(pool);
   await syncWorkerRegistrationAndHeartbeat();
   await manager.restoreActiveSessions();
+  manager.startWatchdog();
   stopPoller = startJobPoller(pool, manager);
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   server.listen(port, '0.0.0.0', () => {
-    console.log(`[Ultimate Bot Worker] Listening on port ${port}`);
+    console.log(`[Ultimate Bot Worker] Listening on port ${port} (always-online 24/7 mode active)`);
   });
 }
 
 async function shutdown() {
   stopPoller?.();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
+  if (selfKeepAliveTimer) clearInterval(selfKeepAliveTimer);
   await manager.shutdownAll();
   await pool.end().catch(() => {});
   server.close(() => process.exit(0));
 }
+
+process.on('unhandledRejection', (err) => {
+  console.error('[Ultimate Bot Worker] Non-fatal unhandled rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Ultimate Bot Worker] Non-fatal uncaught exception:', err);
+});
 
 process.on('SIGTERM', () => void shutdown());
 process.on('SIGINT', () => void shutdown());

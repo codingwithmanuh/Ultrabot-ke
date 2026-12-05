@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { neon } from '@neondatabase/serverless';
 import { drizzle, NeonHttpDatabase } from 'drizzle-orm/neon-http';
-import { and, desc, eq, gt, or, sql as dSql } from 'drizzle-orm';
+import { and, desc, eq, gt, ne, or, sql as dSql } from 'drizzle-orm';
 import * as schema from './schema.js';
 import {
   cleanEnv,
@@ -233,6 +233,15 @@ export function normalizeLoginPhone(raw: string): string {
 }
 
 const DEFAULT_PLANS = [
+  {
+    slug: 'free-starter',
+    name: 'Free Starter',
+    description: 'Included automatically on signup · Always-online WhatsApp bot & 300 AI replies/month.',
+    priceKes: 0,
+    durationDays: 365,
+    monthlyMessageLimit: 300,
+    active: true,
+  },
   {
     slug: 'starter-monthly',
     name: 'Starter Plan',
@@ -526,6 +535,15 @@ async function ensureNeonTablesAndSeed() {
   const plans = await db.select().from(schema.subscriptionPlans).limit(1);
   if (plans.length === 0) {
     await db.insert(schema.subscriptionPlans).values(DEFAULT_PLANS);
+  } else {
+    const [hasFree] = await db
+      .select({ id: schema.subscriptionPlans.id })
+      .from(schema.subscriptionPlans)
+      .where(eq(schema.subscriptionPlans.slug, 'free-starter'))
+      .limit(1);
+    if (!hasFree) {
+      await db.insert(schema.subscriptionPlans).values(DEFAULT_PLANS[0]).onConflictDoNothing();
+    }
   }
   neonBootstrapped = true;
   })().catch((err) => {
@@ -590,6 +608,13 @@ function readLocalDb(): LocalDbShape {
       systemSettings: {},
       whatsappAuthKeys: {},
     };
+    writeLocalDb(data);
+  } else if (!data.subscriptionPlans.some((p) => p.priceKes === 0)) {
+    data.subscriptionPlans.unshift({
+      id: crypto.randomUUID(),
+      ...DEFAULT_PLANS[0],
+      createdAt: new Date().toISOString(),
+    });
     writeLocalDb(data);
   }
   return data;
@@ -792,9 +817,21 @@ export const store = {
         tone: defaultProfile.tone,
         modelId: 'auto',
       });
+      const [freePlan] = await db
+        .select()
+        .from(schema.subscriptionPlans)
+        .where(and(eq(schema.subscriptionPlans.priceKes, 0), eq(schema.subscriptionPlans.active, true)))
+        .limit(1);
+      const subStart = new Date();
+      const subEnd = new Date(
+        subStart.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+      );
       await db.insert(schema.subscriptions).values({
         userId: created.id,
-        status: 'pending_trial',
+        planId: freePlan?.id ?? null,
+        status: 'active',
+        currentPeriodStart: subStart,
+        currentPeriodEnd: subEnd,
       });
       return {
         ...created,
@@ -859,15 +896,20 @@ export const store = {
       modelId: 'auto',
       updatedAt: now,
     });
+    const freePlan = db.subscriptionPlans.find((p) => p.priceKes === 0 && p.active) ?? null;
+    const subStart = new Date();
+    const subEnd = new Date(
+      subStart.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+    );
     db.subscriptions.push({
       id: crypto.randomUUID(),
       userId: user.id,
-      planId: null,
-      status: 'pending_trial',
+      planId: freePlan?.id ?? null,
+      status: 'active',
       trialStartedAt: null,
       trialEndsAt: null,
-      currentPeriodStart: null,
-      currentPeriodEnd: null,
+      currentPeriodStart: subStart.toISOString(),
+      currentPeriodEnd: subEnd.toISOString(),
       updatedAt: now,
     });
     writeLocalDb(db);
@@ -899,6 +941,17 @@ export const store = {
     }
     const db = readLocalDb();
     db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
+    writeLocalDb(db);
+  },
+
+  async deleteUserSessions(userId: string): Promise<void> {
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      await getNeon().delete(schema.sessions).where(eq(schema.sessions.userId, userId));
+      return;
+    }
+    const db = readLocalDb();
+    db.sessions = db.sessions.filter((s) => s.userId !== userId);
     writeLocalDb(db);
   },
 
@@ -1420,11 +1473,40 @@ export const store = {
         .from(schema.subscriptions)
         .where(eq(schema.subscriptions.userId, userId))
         .limit(1);
-      if (!sub) {
-        [sub] = await db
-          .insert(schema.subscriptions)
-          .values({ userId, status: 'pending_trial' })
-          .returning();
+      if (!sub || sub.status === 'pending_trial') {
+        const [freePlan] = await db
+          .select()
+          .from(schema.subscriptionPlans)
+          .where(and(eq(schema.subscriptionPlans.priceKes, 0), eq(schema.subscriptionPlans.active, true)))
+          .limit(1);
+        const now = new Date();
+        const periodEnd = new Date(
+          now.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+        );
+        if (!sub) {
+          [sub] = await db
+            .insert(schema.subscriptions)
+            .values({
+              userId,
+              planId: freePlan?.id ?? null,
+              status: 'active',
+              currentPeriodStart: now,
+              currentPeriodEnd: periodEnd,
+            })
+            .returning();
+        } else {
+          [sub] = await db
+            .update(schema.subscriptions)
+            .set({
+              planId: freePlan?.id ?? null,
+              status: 'active',
+              currentPeriodStart: now,
+              currentPeriodEnd: periodEnd,
+              updatedAt: now,
+            })
+            .where(eq(schema.subscriptions.userId, userId))
+            .returning();
+        }
       }
       const models = await db.select().from(schema.aiModels).where(eq(schema.aiModels.enabled, true));
       const activeProviders = await db
@@ -1484,19 +1566,32 @@ export const store = {
       writeLocalDb(db);
     }
     let sub = db.subscriptions.find((s) => s.userId === userId);
-    if (!sub) {
-      sub = {
-        id: crypto.randomUUID(),
-        userId,
-        planId: null,
-        status: 'pending_trial',
-        trialStartedAt: null,
-        trialEndsAt: null,
-        currentPeriodStart: null,
-        currentPeriodEnd: null,
-        updatedAt: new Date().toISOString(),
-      };
-      db.subscriptions.push(sub);
+    if (!sub || sub.status === 'pending_trial') {
+      const freePlan = db.subscriptionPlans.find((p) => p.priceKes === 0 && p.active) ?? null;
+      const nowDate = new Date();
+      const periodEnd = new Date(
+        nowDate.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+      ).toISOString();
+      if (!sub) {
+        sub = {
+          id: crypto.randomUUID(),
+          userId,
+          planId: freePlan?.id ?? null,
+          status: 'active',
+          trialStartedAt: null,
+          trialEndsAt: null,
+          currentPeriodStart: nowDate.toISOString(),
+          currentPeriodEnd: periodEnd,
+          updatedAt: nowDate.toISOString(),
+        };
+        db.subscriptions.push(sub);
+      } else {
+        sub.planId = freePlan?.id ?? null;
+        sub.status = 'active';
+        sub.currentPeriodStart = nowDate.toISOString();
+        sub.currentPeriodEnd = periodEnd;
+        sub.updatedAt = nowDate.toISOString();
+      }
       writeLocalDb(db);
     }
     return {
@@ -1677,6 +1772,63 @@ export const store = {
     return readLocalDb().subscriptionPlans.find((p) => p.id === planId) ?? null;
   },
 
+  async activateFreePlanForUser(userId: string, planId: string, durationDays: number): Promise<void> {
+    const now = new Date();
+    const ends = new Date(now.getTime() + Math.max(1, durationDays || 365) * 24 * 3600 * 1000);
+    if (hasNeonUrl()) {
+      await ensureNeonTablesAndSeed();
+      const db = getNeon();
+      const [existing] = await db
+        .select({ id: schema.subscriptions.id })
+        .from(schema.subscriptions)
+        .where(eq(schema.subscriptions.userId, userId))
+        .limit(1);
+      if (existing) {
+        await db
+          .update(schema.subscriptions)
+          .set({
+            planId,
+            status: 'active',
+            currentPeriodStart: now,
+            currentPeriodEnd: ends,
+            updatedAt: now,
+          })
+          .where(eq(schema.subscriptions.userId, userId));
+      } else {
+        await db.insert(schema.subscriptions).values({
+          userId,
+          planId,
+          status: 'active',
+          currentPeriodStart: now,
+          currentPeriodEnd: ends,
+        });
+      }
+      return;
+    }
+    const db = readLocalDb();
+    const sub = db.subscriptions.find((s) => s.userId === userId);
+    if (sub) {
+      sub.planId = planId;
+      sub.status = 'active';
+      sub.currentPeriodStart = now.toISOString();
+      sub.currentPeriodEnd = ends.toISOString();
+      sub.updatedAt = now.toISOString();
+    } else {
+      db.subscriptions.push({
+        id: crypto.randomUUID(),
+        userId,
+        planId,
+        status: 'active',
+        trialStartedAt: null,
+        trialEndsAt: null,
+        currentPeriodStart: now.toISOString(),
+        currentPeriodEnd: ends.toISOString(),
+        updatedAt: now.toISOString(),
+      });
+    }
+    writeLocalDb(db);
+  },
+
   async createPlan(input: {
     name: string;
     description: string;
@@ -1812,7 +1964,7 @@ export const store = {
     rawResponse: Record<string, unknown>;
   }): Promise<boolean> {
     const now = new Date();
-    const periodEnd = new Date(now.getTime() + input.durationDays * 86400 * 1000);
+    const periodEnd = new Date(now.getTime() + Math.max(1, input.durationDays || 30) * 86400 * 1000);
 
     if (hasNeonUrl()) {
       await ensureNeonTablesAndSeed();
@@ -1824,7 +1976,7 @@ export const store = {
         .limit(1);
       if (existingReceipt.length > 0) return false;
 
-      await db
+      const updatedPay = await db
         .update(schema.payments)
         .set({
           status: 'CONFIRMED',
@@ -1832,24 +1984,37 @@ export const store = {
           rawResponse: input.rawResponse,
           confirmedAt: now,
         })
-        .where(and(eq(schema.payments.id, input.paymentId), eq(schema.payments.status, 'PENDING')));
+        .where(and(eq(schema.payments.id, input.paymentId), ne(schema.payments.status, 'CONFIRMED')))
+        .returning({ id: schema.payments.id });
+
+      if (updatedPay.length === 0) return false;
 
       await db
-        .update(schema.subscriptions)
-        .set({
+        .insert(schema.subscriptions)
+        .values({
+          userId: input.userId,
           planId: input.planId,
           status: 'active',
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
           updatedAt: now,
         })
-        .where(eq(schema.subscriptions.userId, input.userId));
+        .onConflictDoUpdate({
+          target: schema.subscriptions.userId,
+          set: {
+            planId: input.planId,
+            status: 'active',
+            currentPeriodStart: now,
+            currentPeriodEnd: periodEnd,
+            updatedAt: now,
+          },
+        });
       return true;
     }
 
     const db = readLocalDb();
     if (db.payments.some((p) => p.receiptNumber === input.receiptNumber)) return false;
-    const pay = db.payments.find((p) => p.id === input.paymentId && p.status === 'PENDING');
+    const pay = db.payments.find((p) => p.id === input.paymentId && p.status !== 'CONFIRMED');
     if (!pay) return false;
     pay.status = 'CONFIRMED';
     pay.receiptNumber = input.receiptNumber;
@@ -1863,6 +2028,18 @@ export const store = {
       sub.currentPeriodStart = now.toISOString();
       sub.currentPeriodEnd = periodEnd.toISOString();
       sub.updatedAt = now.toISOString();
+    } else {
+      db.subscriptions.push({
+        id: crypto.randomUUID(),
+        userId: input.userId,
+        planId: input.planId,
+        status: 'active',
+        trialStartedAt: null,
+        trialEndsAt: null,
+        currentPeriodStart: now.toISOString(),
+        currentPeriodEnd: periodEnd.toISOString(),
+        updatedAt: now.toISOString(),
+      });
     }
     writeLocalDb(db);
     return true;
@@ -2280,7 +2457,7 @@ export const store = {
         .limit(1);
       const val = row?.value as { lastSeenAt?: string; activeSessions?: number } | undefined;
       const seenMs = val?.lastSeenAt ? Date.parse(val.lastSeenAt) : 0;
-      const alive = Boolean(seenMs && now - seenMs < 45_000);
+      const alive = Boolean(seenMs && now - seenMs < 90_000);
       return {
         alive,
         activeSessions: alive ? Number(val?.activeSessions ?? 0) : 0,
@@ -2291,7 +2468,7 @@ export const store = {
       | { lastSeenAt?: string; activeSessions?: number }
       | undefined;
     const seenMs = val?.lastSeenAt ? Date.parse(val.lastSeenAt) : 0;
-    const alive = Boolean(seenMs && now - seenMs < 45_000);
+    const alive = Boolean(seenMs && now - seenMs < 90_000);
     return {
       alive,
       activeSessions: alive ? Number(val?.activeSessions ?? 0) : 0,
@@ -2545,6 +2722,16 @@ export const store = {
   },
 
   async listActiveBotSessions(): Promise<Array<{ userId: string; sessionId: string; connectionMethod: string | null; phoneNumber: string | null }>> {
+    const isRecoverableError = (err: string | null) => {
+      const msg = (err || '').toLowerCase();
+      return (
+        !msg.includes('logged out') &&
+        !msg.includes('invalid') &&
+        !msg.includes('replaced') &&
+        !msg.includes('rejected') &&
+        !msg.includes('suspended')
+      );
+    };
     if (hasNeonUrl()) {
       await ensureNeonTablesAndSeed();
       const rows = await getNeon()
@@ -2555,10 +2742,19 @@ export const store = {
           phoneNumber: schema.botConnections.phoneNumber,
           encryptedCreds: schema.botConnections.encryptedCreds,
           status: schema.botConnections.status,
+          lastError: schema.botConnections.lastError,
         })
-        .from(schema.botConnections);
+        .from(schema.botConnections)
+        .innerJoin(schema.users, eq(schema.botConnections.userId, schema.users.id))
+        .where(eq(schema.users.status, 'active'));
       return rows
-        .filter((r) => (r.status === 'connected' || r.status === 'reconnecting') && Boolean(r.encryptedCreds))
+        .filter(
+          (r) =>
+            Boolean(r.encryptedCreds) &&
+            (r.status === 'connected' ||
+              r.status === 'reconnecting' ||
+              (r.status === 'error' && isRecoverableError(r.lastError)))
+        )
         .map(({ userId, sessionId, connectionMethod, phoneNumber }) => ({
           userId,
           sessionId,
@@ -2566,8 +2762,17 @@ export const store = {
           phoneNumber,
         }));
     }
-    return readLocalDb()
-      .botConnections.filter((c) => (c.status === 'connected' || c.status === 'reconnecting') && Boolean(c.encryptedCreds))
+    const db = readLocalDb();
+    const activeUserIds = new Set(db.users.filter((u) => u.status === 'active').map((u) => u.id));
+    return db.botConnections
+      .filter(
+        (c) =>
+          activeUserIds.has(c.userId) &&
+          Boolean(c.encryptedCreds) &&
+          (c.status === 'connected' ||
+            c.status === 'reconnecting' ||
+            (c.status === 'error' && isRecoverableError(c.lastError)))
+      )
       .map((c) => ({
         userId: c.userId,
         sessionId: c.sessionId,
@@ -2639,28 +2844,47 @@ export const store = {
 
   async activateTrialIfPending(userId: string): Promise<void> {
     const now = new Date();
-    const ends = new Date(now.getTime() + 48 * 3600 * 1000);
     if (hasNeonUrl()) {
       await ensureNeonTablesAndSeed();
-      const [sub] = await getNeon()
+      const db = getNeon();
+      const [sub] = await db
         .select()
         .from(schema.subscriptions)
         .where(eq(schema.subscriptions.userId, userId))
         .limit(1);
-      if (sub && sub.status === 'pending_trial' && !sub.trialStartedAt) {
-        await getNeon()
+      if (sub && sub.status === 'pending_trial') {
+        const [freePlan] = await db
+          .select()
+          .from(schema.subscriptionPlans)
+          .where(and(eq(schema.subscriptionPlans.priceKes, 0), eq(schema.subscriptionPlans.active, true)))
+          .limit(1);
+        const ends = new Date(
+          now.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+        );
+        await db
           .update(schema.subscriptions)
-          .set({ status: 'trialing', trialStartedAt: now, trialEndsAt: ends, updatedAt: now })
+          .set({
+            planId: freePlan?.id ?? null,
+            status: 'active',
+            currentPeriodStart: now,
+            currentPeriodEnd: ends,
+            updatedAt: now,
+          })
           .where(eq(schema.subscriptions.userId, userId));
       }
       return;
     }
     const db = readLocalDb();
     const sub = db.subscriptions.find((s) => s.userId === userId);
-    if (sub && sub.status === 'pending_trial' && !sub.trialStartedAt) {
-      sub.status = 'trialing';
-      sub.trialStartedAt = now.toISOString();
-      sub.trialEndsAt = ends.toISOString();
+    if (sub && sub.status === 'pending_trial') {
+      const freePlan = db.subscriptionPlans.find((p) => p.priceKes === 0 && p.active) ?? null;
+      const ends = new Date(
+        now.getTime() + (freePlan?.durationDays || 365) * 24 * 3600 * 1000
+      );
+      sub.planId = freePlan?.id ?? null;
+      sub.status = 'active';
+      sub.currentPeriodStart = now.toISOString();
+      sub.currentPeriodEnd = ends.toISOString();
       sub.updatedAt = now.toISOString();
       writeLocalDb(db);
     }

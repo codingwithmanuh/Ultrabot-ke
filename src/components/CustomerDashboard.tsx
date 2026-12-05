@@ -35,6 +35,7 @@ import MarkdownRenderer from './MarkdownRenderer';
 import MobileBottomNav from './MobileBottomNav';
 import NeonBootLoader from './NeonBootLoader';
 import { PWAInstallButton } from './PWAInstallButton';
+import TextSizeControl from './TextSizeControl';
 import WhatsAppConnectCard from './WhatsAppConnectCard';
 import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
 import aiTrainingCore from '../assets/images/ai_training_core_1795944176960.jpg';
@@ -274,7 +275,7 @@ export default function CustomerDashboard({
   const [paymentHistory, setPaymentHistory] = useState<PaymentItem[]>([]);
   const [lipwaConfigured, setLipwaConfigured] = useState(false);
 
-  const [subStatus, setSubStatus] = useState('pending_trial');
+  const [subStatus, setSubStatus] = useState('active');
   const [subEnd, setSubEnd] = useState<string | null>(null);
 
   const [savingConfig, setSavingConfig] = useState(false);
@@ -937,16 +938,24 @@ export default function CustomerDashboard({
 
   async function checkPaymentStatus(paymentId: string) {
     try {
-      const check = await apiFetch<{ payment: PaymentItem }>(`/api/payments/${paymentId}`);
+      const check = await apiFetch<{ payment: PaymentItem; botReconnected?: boolean }>(
+        `/api/payments/${paymentId}`
+      );
       if (check.payment.status === 'CONFIRMED') {
         stopPayPoll();
         setPayingPlanId(null);
-        setPayNotice(`Payment confirmed! Receipt: ${check.payment.receiptNumber}`);
+        setPayNotice(
+          check.botReconnected
+            ? `Payment confirmed (Receipt: ${check.payment.receiptNumber})! Your plan is active and your bot reconnected automatically.`
+            : `Payment confirmed (Receipt: ${check.payment.receiptNumber})! Your subscription is active automatically.`
+        );
         void loadWorkspace();
       } else if (check.payment.status === 'TIMEOUT' || check.payment.status === 'FAILED') {
         stopPayPoll();
         setPayingPlanId(null);
-        setPayNotice('Payment timed out or was cancelled. Please try again.');
+        setPayNotice(
+          'Payment did not complete within 2 minutes. If you entered your M-Pesa PIN, tap Verify M-Pesa in your payment history below.'
+        );
         void loadWorkspace();
       }
     } catch {
@@ -954,20 +963,40 @@ export default function CustomerDashboard({
     }
   }
 
-  async function initiatePayment(planId: string) {
+  async function initiatePayment(plan: Plan) {
     stopPayPoll();
-    setPayingPlanId(planId);
-    setPayNotice('Sending M-Pesa STK push to your phone...');
+    setPayingPlanId(plan.id);
+    const isFree = plan.priceKes <= 0;
+    setPayNotice(
+      isFree
+        ? `Activating ${plan.name}...`
+        : 'Sending M-Pesa prompt to your phone — pay via M-Pesa to get reconnected instantly...'
+    );
     try {
-      const res = await apiFetch<{ paymentId: string }>('/api/payments/initiate', {
+      const res = await apiFetch<{
+        paymentId?: string;
+        freeActivated?: boolean;
+        message?: string;
+      }>('/api/payments/initiate', {
         method: 'POST',
-        body: JSON.stringify({ planId, phone: mpesaPhone }),
+        body: JSON.stringify({ planId: plan.id, phone: mpesaPhone }),
       });
-      setPayNotice('M-Pesa prompt sent! Enter your PIN on your phone. Verifying automatically...');
 
-      payPollRef.current = setInterval(() => {
-        void checkPaymentStatus(res.paymentId);
-      }, 3000);
+      if (res.freeActivated || isFree) {
+        setPayingPlanId(null);
+        setPayNotice(res.message || `${plan.name} activated immediately!`);
+        void loadWorkspace();
+        return;
+      }
+
+      setPayNotice('M-Pesa prompt sent! Approve on your phone to get reconnected instantly...');
+
+      if (res.paymentId) {
+        const payId = res.paymentId;
+        payPollRef.current = setInterval(() => {
+          void checkPaymentStatus(payId);
+        }, 3000);
+      }
     } catch (err) {
       setPayingPlanId(null);
       setPayNotice(err instanceof Error ? err.message : 'Unable to initiate payment');
@@ -1148,57 +1177,66 @@ export default function CustomerDashboard({
         </div>
 
         <div className="mt-6 space-y-3 border-t border-white/10 pt-4">
+          <TextSizeControl />
           <div className="text-xs">
             <p className="truncate font-mono font-medium text-white">
               {user.phone ? `+${user.phone}` : user.fullName}
             </p>
-            <p className="truncate text-zinc-500">Account Active</p>
+            <p className="truncate text-[#00FF88]">Always-Online Account</p>
           </div>
           {onOpenAdmin && (
             <button
               type="button"
               onClick={onOpenAdmin}
-              className="flex w-full items-center gap-2 rounded-xl border border-[#00FF88]/40 bg-[#00FF88]/10 px-3 py-2 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88]/20"
+              className="flex w-full items-center gap-2 rounded-xl border border-[#00FF88]/40 bg-[#00FF88]/10 px-3 py-2.5 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88]/20"
             >
-              <ShieldCheck className="h-3.5 w-3.5" /> Admin Console
+              <ShieldCheck className="h-4 w-4" /> Admin Console
             </button>
           )}
           <a
             href={WHATSAPP_SUPPORT_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-zinc-300 transition-colors hover:border-[#00FF88]/40 hover:text-[#00FF88]"
+            className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-zinc-300 transition-colors hover:border-[#00FF88]/40 hover:text-[#00FF88]"
           >
-            <MessageCircle className="h-3.5 w-3.5 text-[#00FF88]" /> WhatsApp Help
+            <MessageCircle className="h-4 w-4 text-[#00FF88]" /> WhatsApp Help
           </a>
           <button
             type="button"
             onClick={onLogout}
-            className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-black/50 px-3 py-2 text-xs text-zinc-300 hover:border-red-900/60 hover:text-white"
+            className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-black/50 px-3 py-2.5 text-xs text-zinc-300 hover:border-red-900/60 hover:text-white"
           >
-            <LogOut className="h-3.5 w-3.5" /> Sign Out
+            <LogOut className="h-4 w-4" /> Sign Out
           </button>
         </div>
       </aside>
 
       {/* Main Content */}
       <div className="relative z-10 min-w-0 flex-1">
-        <header className="glass-panel pt-safe sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-x-0 border-t-0 px-4 py-3.5 sm:px-6 sm:py-4">
-          <div className="flex items-center gap-2.5">
+        <header className="glass-panel pt-safe sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2.5 border-x-0 border-t-0 px-4 py-3 sm:px-6 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
             <img
               src="/icon.svg"
               alt="Ultimate Bot"
-              className="h-8 w-8 rounded-lg lg:hidden"
+              className="h-8 w-8 shrink-0 rounded-lg lg:hidden"
             />
-            <div className="text-xs text-zinc-400">
+            <div className="min-w-0 text-sm text-zinc-400">
               <span className="hidden sm:inline">Bot Console / </span>
-              <span className="font-semibold text-white">{navItems.find((n) => n.key === tab)?.label}</span>
+              <span className="truncate font-semibold text-white">
+                {navItems.find((n) => n.key === tab)?.label}
+              </span>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="sm:hidden">
+              <TextSizeControl compact />
+            </div>
+            <div className="hidden sm:block lg:hidden">
+              <TextSizeControl />
+            </div>
             <span
-              className={`hidden items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10px] sm:inline-flex ${
+              className={`hidden items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-xs sm:inline-flex ${
                 autoSaveState === 'offline'
                   ? 'border-amber-500/40 bg-amber-950/30 text-amber-300'
                   : autoSaveState === 'saving'
@@ -1212,9 +1250,9 @@ export default function CustomerDashboard({
               }
             >
               {autoSaveState === 'offline' ? (
-                <Cloud className="h-3 w-3" />
+                <Cloud className="h-3.5 w-3.5" />
               ) : (
-                <CheckCircle2 className="h-3 w-3" />
+                <CheckCircle2 className="h-3.5 w-3.5" />
               )}
               <span>
                 {autoSaveState === 'offline'
@@ -1227,7 +1265,7 @@ export default function CustomerDashboard({
             <span className="text-zinc-400">
               <span className="hidden sm:inline">Plan: </span>
               <span className="font-mono font-semibold text-[#00FF88]">
-                {subStatus.replace(/_/g, ' ').toUpperCase()}
+                {subStatus === 'pending_trial' ? 'FREE ACTIVE' : subStatus.replace(/_/g, ' ').toUpperCase()}
               </span>
               {subEnd ? <span className="hidden md:inline"> · Ends {new Date(subEnd).toLocaleDateString()}</span> : ''}
             </span>
@@ -1236,18 +1274,22 @@ export default function CustomerDashboard({
               <button
                 type="button"
                 onClick={onOpenAdmin}
-                className="font-semibold text-[#00FF88] hover:underline lg:hidden"
+                className="rounded-lg border border-[#00FF88]/30 bg-[#00FF88]/10 px-2.5 py-1.5 font-semibold text-[#00FF88] hover:bg-[#00FF88]/20 lg:hidden"
               >
                 Admin
               </button>
             )}
-            <button type="button" onClick={onLogout} className="text-zinc-400 hover:text-white lg:hidden">
+            <button
+              type="button"
+              onClick={onLogout}
+              className="rounded-lg border border-white/10 px-2.5 py-1.5 text-zinc-300 hover:text-white lg:hidden"
+            >
               Sign Out
             </button>
           </div>
         </header>
 
-        <main className="mx-auto max-w-5xl space-y-6 p-4 pb-28 sm:p-6 lg:pb-12">
+        <main className="mx-auto max-w-5xl space-y-6 p-3.5 pb-28 sm:p-6 lg:pb-12">
           {tab === 'whatsapp' && (
             <div className="space-y-6">
               <WhatsAppConnectCard
@@ -2206,22 +2248,22 @@ export default function CustomerDashboard({
           )}
 
           {tab === 'activity' && (
-            <section className="glass-card rounded-2xl p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+            <section className="glass-card rounded-2xl p-4 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
                 <div>
-                  <h2 className="font-display text-base font-semibold text-white">
+                  <h2 className="font-display text-lg font-semibold text-white">
                     WhatsApp Messages ({recentMessages.length})
                   </h2>
-                  <p className="text-xs text-zinc-400">
-                    Live incoming chats, AI replies, and manual WhatsApp replies synced from your worker.
+                  <p className="text-sm text-zinc-400">
+                    Live incoming chats, AI replies, and manual WhatsApp replies synced 24/7.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex rounded-xl border border-white/10 bg-black/50 p-0.5 text-[11px]">
+                <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                  <div className="flex rounded-xl border border-white/10 bg-black/50 p-0.5 text-xs">
                     <button
                       type="button"
                       onClick={() => setMsgViewMode('threads')}
-                      className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                      className={`min-h-[36px] rounded-lg px-3 py-1 font-semibold transition-colors ${
                         msgViewMode === 'threads' ? 'bg-[#00FF88] text-black' : 'text-zinc-400 hover:text-white'
                       }`}
                     >
@@ -2230,27 +2272,27 @@ export default function CustomerDashboard({
                     <button
                       type="button"
                       onClick={() => setMsgViewMode('table')}
-                      className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                      className={`min-h-[36px] rounded-lg px-3 py-1 font-semibold transition-colors ${
                         msgViewMode === 'table' ? 'bg-[#00FF88] text-black' : 'text-zinc-400 hover:text-white'
                       }`}
                     >
                       All Log
                     </button>
                   </div>
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-zinc-500" />
+                  <div className="relative min-w-0 flex-1 sm:w-52 sm:flex-initial">
+                    <Search className="pointer-events-none absolute top-3 left-3 h-4 w-4 text-zinc-500" />
                     <input
                       value={msgQuery}
                       onChange={(e) => setMsgQuery(e.target.value)}
                       placeholder="Filter messages or number..."
-                      className="glass-input rounded-xl py-1.5 pr-3 pl-8 text-xs text-white"
+                      className="glass-input w-full rounded-xl py-2 pr-3 pl-9 text-sm text-white"
                     />
                   </div>
                   {msgViewMode === 'table' && (
                     <select
                       value={msgFilter}
                       onChange={(e) => setMsgFilter(e.target.value as 'all' | 'inbound' | 'outbound')}
-                      className="glass-input rounded-xl px-3 py-1.5 text-xs text-white"
+                      className="glass-input min-h-[38px] rounded-xl px-3 py-1.5 text-sm text-white"
                     >
                       <option value="all">All</option>
                       <option value="inbound">Inbound</option>
@@ -2260,10 +2302,10 @@ export default function CustomerDashboard({
                   <button
                     type="button"
                     onClick={() => void loadMessages()}
-                    className="rounded-xl border border-white/15 bg-black/50 p-2 text-zinc-300 hover:border-[#00FF88] hover:text-[#00FF88]"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-black/50 text-zinc-300 hover:border-[#00FF88] hover:text-[#00FF88]"
                     aria-label="Refresh messages"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
+                    <RefreshCw className="h-4 w-4" />
                   </button>
                 </div>
               </div>
@@ -2271,9 +2313,9 @@ export default function CustomerDashboard({
               {msgViewMode === 'threads' ? (
                 <div className="mt-5 grid gap-4 lg:grid-cols-12">
                   {/* Conversation List */}
-                  <div className="space-y-2 lg:col-span-4">
+                  <div className="space-y-2.5 lg:col-span-4">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                         Conversations ({conversationThreads.length})
                       </span>
                       <button
@@ -2282,21 +2324,21 @@ export default function CustomerDashboard({
                           setSelectedContact('__new__');
                           setMsgError('');
                         }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#00FF88]/40 bg-[#00FF88]/10 px-2.5 py-1 text-[11px] font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black"
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[#00FF88]/40 bg-[#00FF88]/10 px-3 py-1 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black"
                       >
-                        <Plus className="h-3 w-3" /> New Chat
+                        <Plus className="h-3.5 w-3.5" /> New Chat
                       </button>
                     </div>
 
-                    <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+                    <div className="max-h-[220px] space-y-2 overflow-y-auto pr-1 lg:max-h-[440px]">
                       {conversationThreads.length === 0 ? (
-                        <div className="rounded-xl border border-white/10 bg-black/40 p-5 text-center text-xs text-zinc-500">
+                        <div className="rounded-xl border border-white/10 bg-black/40 p-5 text-center text-sm text-zinc-400">
                           <p>No conversations yet.</p>
                           {waStatus !== 'connected' && (
                             <button
                               type="button"
                               onClick={() => setTab('whatsapp')}
-                              className="neon-glow-btn mt-3 rounded-xl bg-[#00FF88] px-3.5 py-1.5 text-[11px] font-semibold text-black"
+                              className="neon-glow-btn mt-3 min-h-[40px] rounded-xl bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black"
                             >
                               Connect WhatsApp
                             </button>
@@ -2313,7 +2355,7 @@ export default function CustomerDashboard({
                                 setSelectedContact(t.remoteJid);
                                 setMsgError('');
                               }}
-                              className={`w-full rounded-xl p-3 text-left text-xs transition-all ${
+                              className={`min-h-[52px] w-full rounded-xl p-3 text-left text-sm transition-all ${
                                 active
                                   ? 'neon-glow-card'
                                   : 'border border-white/10 bg-black/45 hover:border-[#00FF88]/40'
@@ -2321,9 +2363,9 @@ export default function CustomerDashboard({
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="truncate font-mono font-semibold text-white">{t.label}</span>
-                                <span className="shrink-0 font-mono text-[10px] text-zinc-500">{t.count}</span>
+                                <span className="shrink-0 font-mono text-xs text-zinc-400">{t.count}</span>
                               </div>
-                              <p className="mt-1 truncate text-[11px] text-zinc-400">
+                              <p className="mt-1 truncate text-xs text-zinc-400">
                                 {t.lastMessage.direction === 'outbound' ? 'You: ' : ''}
                                 {t.lastMessage.content}
                               </p>
@@ -2335,7 +2377,7 @@ export default function CustomerDashboard({
                   </div>
 
                   {/* Active Thread & Composer */}
-                  <div className="flex flex-col justify-between rounded-xl border border-white/10 bg-black/50 p-4 lg:col-span-8">
+                  <div className="flex flex-col justify-between rounded-xl border border-white/10 bg-black/50 p-3.5 sm:p-4 lg:col-span-8">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
                       {activeThreadContact === '__new__' ? (
                         <input
@@ -2343,25 +2385,25 @@ export default function CustomerDashboard({
                           value={newRecipient}
                           onChange={(e) => setNewRecipient(e.target.value)}
                           placeholder="Recipient WhatsApp number (e.g. 254712345678)"
-                          className="glass-input w-full rounded-xl px-3 py-2 font-mono text-xs text-white"
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white"
                         />
                       ) : (
                         <div>
-                          <p className="font-mono text-sm font-semibold text-white">
+                          <p className="font-mono text-base font-semibold text-white">
                             {formatContactLabel(activeThreadContact).label}
                           </p>
-                          <p className="font-mono text-[10px] text-zinc-500">{activeThreadContact}</p>
+                          <p className="font-mono text-xs text-zinc-500">{activeThreadContact}</p>
                         </div>
                       )}
                     </div>
 
-                    <div className="my-4 max-h-[320px] min-h-[200px] space-y-2.5 overflow-y-auto pr-1 text-xs">
+                    <div className="my-4 max-h-[340px] min-h-[210px] space-y-3 overflow-y-auto pr-1 text-sm">
                       {activeThreadContact === '__new__' ? (
-                        <p className="py-12 text-center text-zinc-500">
+                        <p className="py-12 text-center text-zinc-400">
                           Enter a WhatsApp number above and type your message below to send directly.
                         </p>
                       ) : activeThreadMessages.length === 0 ? (
-                        <p className="py-12 text-center text-zinc-500">No messages in this thread yet.</p>
+                        <p className="py-12 text-center text-zinc-400">No messages in this thread yet.</p>
                       ) : (
                         activeThreadMessages.map((m) => (
                           <div
@@ -2369,14 +2411,14 @@ export default function CustomerDashboard({
                             className={`flex ${m.direction === 'outbound' ? 'justify-end' : 'justify-start'}`}
                           >
                             <div
-                              className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 ${
+                              className={`max-w-[88%] rounded-2xl px-4 py-2.5 ${
                                 m.direction === 'outbound'
                                   ? 'border border-[#00FF88]/40 bg-[#00FF88]/10 text-zinc-100'
                                   : 'border border-white/10 bg-white/[0.04] text-zinc-200'
                               }`}
                             >
                               <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
-                              <p className="mt-1 text-right font-mono text-[10px] tabular-nums text-zinc-500">
+                              <p className="mt-1 text-right font-mono text-[11px] tabular-nums text-zinc-400">
                                 {m.direction === 'outbound' ? 'Sent · ' : 'Received · '}
                                 {new Date(m.createdAt).toLocaleTimeString()}
                               </p>
@@ -2388,7 +2430,7 @@ export default function CustomerDashboard({
 
                     <form onSubmit={sendWhatsAppReply} className="space-y-2 border-t border-white/10 pt-3">
                       {msgError && (
-                        <p className="rounded-lg border border-red-900/60 bg-red-950/35 px-3 py-2 text-[11px] text-red-400">
+                        <p className="rounded-lg border border-red-900/60 bg-red-950/35 px-3 py-2 text-xs text-red-400">
                           {msgError}
                         </p>
                       )}
@@ -2401,7 +2443,7 @@ export default function CustomerDashboard({
                               ? 'Type a manual WhatsApp reply...'
                               : 'Connect WhatsApp first to send messages directly'
                           }
-                          className="glass-input flex-1 rounded-xl px-3.5 py-2 text-xs text-white"
+                          className="glass-input min-w-0 flex-1 rounded-xl px-3.5 py-2.5 text-sm text-white"
                         />
                         <button
                           type="submit"
@@ -2410,10 +2452,10 @@ export default function CustomerDashboard({
                             !replyText.trim() ||
                             (activeThreadContact === '__new__' && !newRecipient.trim())
                           }
-                          className="neon-glow-btn inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black disabled:opacity-40"
+                          className="neon-glow-btn inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-[#00FF88] px-4 py-2 text-sm font-semibold text-black disabled:opacity-40"
                         >
-                          <Send className="h-3.5 w-3.5" />
-                          {sendingMsg ? 'Sending...' : 'Send'}
+                          <Send className="h-4 w-4" />
+                          <span>{sendingMsg ? 'Sending...' : 'Send'}</span>
                         </button>
                       </div>
                     </form>
@@ -2421,7 +2463,7 @@ export default function CustomerDashboard({
                 </div>
               ) : filteredMessages.length === 0 ? (
                 <div className="py-12 text-center">
-                  <p className="text-sm text-zinc-400">
+                  <p className="text-base text-zinc-400">
                     {recentMessages.length === 0
                       ? 'No messages recorded for your bot yet.'
                       : 'No messages match your filter.'}
@@ -2430,7 +2472,7 @@ export default function CustomerDashboard({
                     <button
                       type="button"
                       onClick={() => setTab('whatsapp')}
-                      className="neon-glow-btn mt-4 rounded-xl bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black"
+                      className="neon-glow-btn mt-4 min-h-[44px] rounded-xl bg-[#00FF88] px-5 py-2.5 text-sm font-semibold text-black"
                     >
                       Connect WhatsApp
                     </button>
@@ -2475,14 +2517,14 @@ export default function CustomerDashboard({
 
           {tab === 'billing' && (
             <div className="space-y-6">
-              <section className="neon-glow-card rounded-2xl p-6">
+              <section className="neon-glow-card rounded-2xl p-4 sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
                   <div>
-                    <h2 className="font-display text-base font-semibold text-white">
-                      Upgrade or Renew via M-Pesa
+                    <h2 className="font-display text-lg font-semibold text-white">
+                      Plans &amp; Instant M-Pesa Reconnection
                     </h2>
-                    <p className="text-xs text-zinc-400">
-                      Enter your Safaricom number, pick a plan, and approve the STK push on your phone.
+                    <p className="mt-0.5 text-sm text-zinc-400">
+                      Your Free Plan is included automatically on signup. Pay via M-Pesa — get reconnected instantly.
                     </p>
                   </div>
                   {!lipwaConfigured && (
@@ -2490,7 +2532,7 @@ export default function CustomerDashboard({
                       href={WHATSAPP_SUPPORT_URL}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-xs text-amber-300 hover:underline"
+                      className="text-sm text-amber-300 hover:underline"
                     >
                       M-Pesa checkout activating soon · Need help? WhatsApp +254 746 100 508
                     </a>
@@ -2498,51 +2540,66 @@ export default function CustomerDashboard({
                 </div>
 
                 <div className="mt-4 max-w-sm">
-                  <label className="mb-1.5 block text-xs text-zinc-400">M-Pesa Phone Number</label>
+                  <label className="mb-1.5 block text-sm text-zinc-300">
+                    M-Pesa Phone Number (for paid upgrades)
+                  </label>
                   <input
                     type="tel"
                     placeholder="0712345678 or 254712345678"
                     value={mpesaPhone}
                     onChange={(e) => setMpesaPhone(e.target.value)}
-                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-base text-white"
                   />
                 </div>
 
                 {payNotice && (
-                  <p className="mt-4 rounded-xl border border-[#00FF88]/40 bg-black/60 px-4 py-2.5 text-xs text-[#00FF88]">
+                  <p className="mt-4 rounded-xl border border-[#00FF88]/40 bg-black/60 px-4 py-3 text-sm text-[#00FF88]">
                     {payNotice}
                   </p>
                 )}
 
-                <div className="mt-5 grid gap-4 md:grid-cols-3">
-                  {plans.map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex flex-col justify-between rounded-xl border border-white/10 bg-black/50 p-4"
-                    >
-                      <div>
-                        <p className="text-sm font-semibold text-white">{p.name}</p>
-                        <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#00FF88]">
-                          KES {p.priceKes.toLocaleString()}{' '}
-                          <span className="text-[11px] font-normal text-zinc-500">
-                            / {p.durationDays}d
-                          </span>
-                        </p>
-                        <p className="mt-2 text-xs text-zinc-400">{p.description}</p>
-                        <p className="mt-1 font-mono text-[11px] text-zinc-500">
-                          Up to {p.monthlyMessageLimit.toLocaleString()} replies
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={payingPlanId !== null}
-                        onClick={() => initiatePayment(p.id)}
-                        className="neon-glow-btn mt-4 w-full rounded-xl bg-[#00FF88] py-2 text-xs font-semibold text-black disabled:opacity-50"
+                <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {plans.map((p) => {
+                    const isFree = p.priceKes <= 0;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`flex flex-col justify-between rounded-xl border p-4 ${
+                          isFree
+                            ? 'border-[#00FF88]/35 bg-[#00FF88]/[0.06]'
+                            : 'border-white/10 bg-black/50'
+                        }`}
                       >
-                        {payingPlanId === p.id ? 'Waiting for PIN...' : 'Pay via M-Pesa'}
-                      </button>
-                    </div>
-                  ))}
+                        <div>
+                          <p className="text-base font-semibold text-white">{p.name}</p>
+                          <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#00FF88]">
+                            {isFree ? 'FREE' : `KES ${p.priceKes.toLocaleString()}`}{' '}
+                            <span className="text-xs font-normal text-zinc-400">
+                              / {p.durationDays}d
+                            </span>
+                          </p>
+                          <p className="mt-2 text-sm text-zinc-300">{p.description}</p>
+                          <p className="mt-1.5 font-mono text-xs text-zinc-400">
+                            Up to {p.monthlyMessageLimit.toLocaleString()} replies
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={payingPlanId !== null}
+                          onClick={() => initiatePayment(p)}
+                          className="neon-glow-btn mt-4 min-h-[44px] w-full rounded-xl bg-[#00FF88] py-2.5 text-sm font-semibold text-black disabled:opacity-50"
+                        >
+                          {payingPlanId === p.id
+                            ? isFree
+                              ? 'Activating...'
+                              : 'Waiting for M-Pesa...'
+                            : isFree
+                              ? 'Activate Free Plan'
+                              : 'Pay via M-Pesa'}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
 
@@ -2582,13 +2639,13 @@ export default function CustomerDashboard({
                             >
                               <div className="inline-flex items-center gap-2">
                                 <span>{p.status}</span>
-                                {p.status === 'PENDING' && (
+                                {(p.status === 'PENDING' || p.status === 'TIMEOUT') && (
                                   <button
                                     type="button"
                                     onClick={() => void checkPaymentStatus(p.id)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2 py-0.5 text-[11px] font-normal text-[#00FF88] hover:border-[#00FF88]"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1 text-xs font-normal text-[#00FF88] hover:border-[#00FF88]"
                                   >
-                                    <RefreshCw className="h-3 w-3" /> Check
+                                    <RefreshCw className="h-3 w-3" /> Verify M-Pesa
                                   </button>
                                 )}
                               </div>

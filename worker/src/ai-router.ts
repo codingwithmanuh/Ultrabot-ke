@@ -200,8 +200,10 @@ export async function generateClientAiReply(
   const now = Date.now();
   const allowed =
     userRow.role === 'admin' ||
+    sub?.status === 'free' ||
+    sub?.status === 'pending_trial' ||
     (sub?.status === 'trialing' && sub.trial_ends_at && sub.trial_ends_at.getTime() > now) ||
-    (sub?.status === 'active' && sub.current_period_end && sub.current_period_end.getTime() > now);
+    (sub?.status === 'active' && (!sub.current_period_end || sub.current_period_end.getTime() > now));
   if (!allowed) return null;
 
   if (!params.skipInboundInsert) {

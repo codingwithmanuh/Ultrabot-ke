@@ -18,7 +18,10 @@ import { decryptSecret, encryptSecret } from './crypto.js';
 import { executeBotPipeline } from './botTools.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
-const MAX_RECONNECT_ATTEMPTS = 5;
+const FAST_RECONNECT_ATTEMPTS = 5;
+const WATCHDOG_INTERVAL_MS = 30_000;
+const PRESENCE_KEEPALIVE_MS = 120_000;
+const STUCK_HANDSHAKE_MS = 75_000;
 
 function encryptBaileysJson(val: unknown): string {
   return encryptSecret(JSON.stringify(val, BufferJSON.replacer));
@@ -153,7 +156,25 @@ class EmbeddedWhatsAppEngine {
   private manualDisconnects = new Set<string>();
   private reconnectAttempts = new Map<string, number>();
   private chatQueues = new Map<string, Promise<void>>();
+  private lastPresencePing = new Map<string, number>();
+  private sessionStartedAt = new Map<string, number>();
+  private startingSessions = new Set<string>();
+  private watchdogTimer: NodeJS.Timeout | null = null;
   private booted = false;
+
+  private async isExternalWorkerAlive(): Promise<boolean> {
+    const [workerUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
+    if (heartbeat.alive) return true;
+    if (!workerUrl) return false;
+    try {
+      const ping = await fetch(`${workerUrl.replace(/\/$/, '')}/health`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      return ping.ok;
+    } catch {
+      return false;
+    }
+  }
 
   async startSession(params: {
     userId: string;
@@ -167,13 +188,17 @@ class EmbeddedWhatsAppEngine {
     if (conn.sessionId !== params.sessionId) {
       throw new Error('Session ownership verification failed');
     }
+    const userMeta = await store.getBotUserStatus(params.userId);
+    if (!userMeta || userMeta.status !== 'active') {
+      throw new Error('Account suspended by administrator.');
+    }
 
-    const [workerUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
-    if (workerUrl || heartbeat.alive) {
+    if (await this.isExternalWorkerAlive()) {
       throw new Error('External WhatsApp worker is active; request should route through the worker.');
     }
 
     this.manualDisconnects.delete(params.sessionId);
+    this.startingSessions.add(params.sessionId);
     this.stopLocal(params.sessionId);
 
     if (params.freshAuth) {
@@ -192,22 +217,38 @@ class EmbeddedWhatsAppEngine {
       lastError: null,
     });
 
-    const { state, saveCreds, clearAll } = await useStoreAuthState(params.sessionId);
-    const { version } = await fetchLatestBaileysVersion();
+    let sock: WASocket;
+    let state: Awaited<ReturnType<typeof useStoreAuthState>>['state'];
+    let saveCreds: Awaited<ReturnType<typeof useStoreAuthState>>['saveCreds'];
+    let clearAll: Awaited<ReturnType<typeof useStoreAuthState>>['clearAll'];
+    try {
+      const auth = await useStoreAuthState(params.sessionId);
+      state = auth.state;
+      saveCreds = auth.saveCreds;
+      clearAll = auth.clearAll;
+      const { version } = await fetchLatestBaileysVersion();
 
-    const sock = makeWASocket({
-      version,
-      logger: logger.child({ sessionId: params.sessionId }),
-      browser: Browsers.ubuntu('Chrome'),
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
-      },
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-    });
+      sock = makeWASocket({
+        version,
+        logger: logger.child({ sessionId: params.sessionId }),
+        browser: Browsers.ubuntu('Chrome'),
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger),
+        },
+        keepAliveIntervalMs: 25_000,
+        connectTimeoutMs: 60_000,
+        defaultQueryTimeoutMs: 60_000,
+        retryRequestDelayMs: 500,
+        markOnlineOnConnect: true,
+        syncFullHistory: false,
+      });
 
-    this.sockets.set(params.sessionId, sock);
+      this.sockets.set(params.sessionId, sock);
+      this.sessionStartedAt.set(params.sessionId, Date.now());
+    } finally {
+      this.startingSessions.delete(params.sessionId);
+    }
     let pairingRequested = false;
     let resolveWait: ((result: { pairingCode?: string; qr?: string }) => void) | null = null;
     let waitTimer: NodeJS.Timeout | null = null;
@@ -294,6 +335,8 @@ class EmbeddedWhatsAppEngine {
 
       if (connection === 'open') {
         this.reconnectAttempts.delete(params.sessionId);
+        this.lastPresencePing.set(params.sessionId, Date.now());
+        void sock.sendPresenceUpdate('available').catch(() => {});
         const linkedPhone = normalizeBareJid(sock.user?.id) || params.phoneNumber || null;
         await store.markBotConnected(params.sessionId, linkedPhone, {
           accountName: sock.user?.name || null,
@@ -340,6 +383,16 @@ class EmbeddedWhatsAppEngine {
           return;
         }
 
+        if (statusCode === DisconnectReason.forbidden) {
+          this.stopLocal(params.sessionId);
+          await store.updateBotConnection(params.userId, {
+            status: 'error',
+            lastError: 'WhatsApp rejected this session (403 Forbidden). Click Connect WhatsApp to link again.',
+          });
+          finishWait({});
+          return;
+        }
+
         if (!state.creds.registered && (statusCode === DisconnectReason.timedOut || /qr refs/i.test(errMsg))) {
           this.stopLocal(params.sessionId);
           await store.updateBotConnection(params.userId, {
@@ -355,26 +408,21 @@ class EmbeddedWhatsAppEngine {
         }
 
         const attempt = this.reconnectAttempts.get(params.sessionId) ?? 0;
-        if (statusCode !== DisconnectReason.restartRequired && attempt >= MAX_RECONNECT_ATTEMPTS) {
-          this.stopLocal(params.sessionId);
-          this.reconnectAttempts.delete(params.sessionId);
-          await store.updateBotConnection(params.userId, {
-            status: 'error',
-            lastError: 'Connection failed after multiple retry attempts. Click Reconnect or Refresh QR code.',
-          });
-          finishWait({});
-          return;
-        }
-
         if (statusCode !== DisconnectReason.restartRequired) {
           this.reconnectAttempts.set(params.sessionId, attempt + 1);
         }
 
-        await store.updateBotConnection(params.userId, { status: 'reconnecting' });
+        await store.updateBotConnection(params.userId, { status: 'reconnecting', lastError: null });
         const delayMs =
-          statusCode === DisconnectReason.restartRequired ? 600 : Math.min(30_000, 3000 * 2 ** attempt);
+          statusCode === DisconnectReason.restartRequired
+            ? 500
+            : attempt < FAST_RECONNECT_ATTEMPTS
+              ? Math.min(30_000, 3000 * 2 ** attempt)
+              : 60_000;
 
+        this.stopLocal(params.sessionId);
         const timer = setTimeout(() => {
+          this.timers.delete(params.sessionId);
           if (this.manualDisconnects.has(params.sessionId)) return;
           void this.startSession({
             ...params,
@@ -382,8 +430,8 @@ class EmbeddedWhatsAppEngine {
             waitForCodeMs: 0,
           }).catch(async (err) => {
             await store.updateBotConnection(params.userId, {
-              status: 'error',
-              lastError: err instanceof Error ? err.message : 'Reconnection failed',
+              status: 'reconnecting',
+              lastError: err instanceof Error ? err.message : 'Reconnection retrying',
             });
           });
         }, delayMs);
@@ -491,9 +539,9 @@ class EmbeddedWhatsAppEngine {
         new Date(subscription.trialEndsAt).getTime() > now;
       const activeOk =
         subscription.status === 'active' &&
-        subscription.currentPeriodEnd &&
-        new Date(subscription.currentPeriodEnd).getTime() > now;
-      if (!isAdmin && !trialOk && !activeOk) return;
+        (!subscription.currentPeriodEnd || new Date(subscription.currentPeriodEnd).getTime() > now);
+      const freeFallback = subscription.status === 'free' || subscription.status === 'pending_trial';
+      if (!isAdmin && !trialOk && !activeOk && !freeFallback) return;
 
       const note = `Thanks for sending that ${params.extracted.mediaLabel}. I currently understand text messages best—please type what you need and I will assist right away.`;
       const sent = await params.sock.sendMessage(params.remoteJid, { text: note });
@@ -533,9 +581,9 @@ class EmbeddedWhatsAppEngine {
       new Date(subscription.trialEndsAt).getTime() > now;
     const activeOk =
       subscription.status === 'active' &&
-      subscription.currentPeriodEnd &&
-      new Date(subscription.currentPeriodEnd).getTime() > now;
-    if (!isAdmin && !trialOk && !activeOk) return;
+      (!subscription.currentPeriodEnd || new Date(subscription.currentPeriodEnd).getTime() > now);
+    const freeFallback = subscription.status === 'free' || subscription.status === 'pending_trial';
+    if (!isAdmin && !trialOk && !activeOk && !freeFallback) return;
 
     const history = await store.getBotConversationHistory(
       params.userId,
@@ -591,7 +639,31 @@ class EmbeddedWhatsAppEngine {
     if (conn.sessionId !== params.sessionId) {
       throw new Error('Session ownership verification failed');
     }
-    const sock = this.sockets.get(params.sessionId);
+    let sock = this.sockets.get(params.sessionId);
+    if (!sock || !sock.user) {
+      const savedCreds = await store.getWaCreds(params.sessionId);
+      if (savedCreds && conn.status !== 'disconnected') {
+        if (!sock && !this.timers.has(params.sessionId) && !this.startingSessions.has(params.sessionId)) {
+          void this.startSession({
+            userId: params.userId,
+            sessionId: params.sessionId,
+            method: conn.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+            phoneNumber: conn.phoneNumber ?? undefined,
+            freshAuth: false,
+            waitForCodeMs: 0,
+          }).catch(() => {});
+        }
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 350));
+          const candidate = this.sockets.get(params.sessionId);
+          if (candidate?.user) {
+            sock = candidate;
+            break;
+          }
+        }
+      }
+    }
     if (!sock || !sock.user) {
       throw new Error('WhatsApp session is not currently connected. Connect or Reconnect first.');
     }
@@ -641,11 +713,30 @@ class EmbeddedWhatsAppEngine {
     await store.clearWaAuthState(sessionId);
   }
 
+  async pauseSession(sessionId: string, reason: string, userId?: string) {
+    if (userId) {
+      const conn = await store.getOrCreateBotConnection(userId);
+      if (conn.sessionId !== sessionId) {
+        throw new Error('Session ownership verification failed');
+      }
+    }
+    this.manualDisconnects.add(sessionId);
+    this.reconnectAttempts.delete(sessionId);
+    this.stopLocal(sessionId);
+    if (userId) {
+      await store.updateBotConnection(userId, {
+        status: 'disconnected',
+        pairingCode: null,
+        qrCode: null,
+        lastError: reason,
+      });
+    }
+  }
+
   async restoreOnBoot() {
     if (this.booted) return;
     this.booted = true;
-    const [workerUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
-    if (workerUrl || heartbeat.alive) return;
+    if (await this.isExternalWorkerAlive()) return;
     const sessions = await store.listActiveBotSessions();
     for (const s of sessions) {
       void this.startSession({
@@ -654,6 +745,67 @@ class EmbeddedWhatsAppEngine {
         method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
         phoneNumber: s.phoneNumber ?? undefined,
       }).catch((err) => console.error('Failed to restore WhatsApp session:', err));
+    }
+    if (!this.watchdogTimer) {
+      this.watchdogTimer = setInterval(() => {
+        void this.runWatchdogTick().catch(() => {});
+      }, WATCHDOG_INTERVAL_MS);
+    }
+  }
+
+  private async runWatchdogTick() {
+    if (await this.isExternalWorkerAlive()) return;
+    const sessions = await store.listActiveBotSessions();
+    const now = Date.now();
+    for (const s of sessions) {
+      if (this.manualDisconnects.has(s.sessionId)) continue;
+      const sock = this.sockets.get(s.sessionId);
+      if (!sock) {
+        if (!this.timers.has(s.sessionId) && !this.startingSessions.has(s.sessionId)) {
+          void this.startSession({
+            userId: s.userId,
+            sessionId: s.sessionId,
+            method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+            phoneNumber: s.phoneNumber ?? undefined,
+          }).catch(() => {});
+        }
+        continue;
+      }
+
+      const startedAt = this.sessionStartedAt.get(s.sessionId) ?? now;
+      if (!sock.user && now - startedAt > STUCK_HANDSHAKE_MS && !this.startingSessions.has(s.sessionId)) {
+        this.stopLocal(s.sessionId);
+        void this.startSession({
+          userId: s.userId,
+          sessionId: s.sessionId,
+          method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+          phoneNumber: s.phoneNumber ?? undefined,
+        }).catch(() => {});
+        continue;
+      }
+
+      if (sock.user) {
+        const lastPing = this.lastPresencePing.get(s.sessionId) ?? 0;
+        if (now - lastPing >= PRESENCE_KEEPALIVE_MS) {
+          try {
+            await Promise.race([
+              sock.sendPresenceUpdate('available'),
+              new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('Presence ping timeout')), 8000)
+              ),
+            ]);
+            this.lastPresencePing.set(s.sessionId, now);
+          } catch {
+            this.stopLocal(s.sessionId);
+            void this.startSession({
+              userId: s.userId,
+              sessionId: s.sessionId,
+              method: s.connectionMethod === 'qr' ? 'qr' : 'pairing_code',
+              phoneNumber: s.phoneNumber ?? undefined,
+            }).catch(() => {});
+          }
+        }
+      }
     }
   }
 

@@ -21,6 +21,7 @@ import { apiFetch } from '../lib/api';
 import MarkdownRenderer from './MarkdownRenderer';
 import MobileBottomNav from './MobileBottomNav';
 import { PWAInstallButton } from './PWAInstallButton';
+import TextSizeControl from './TextSizeControl';
 import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
 import heroBotShowcase from '../assets/images/hero_bot_showcase_1795944176863.jpg';
 import aiTrainingCore from '../assets/images/ai_training_core_1795944176960.jpg';
@@ -41,6 +42,14 @@ interface PublicPlan {
 }
 
 const DEFAULT_SHOWCASE_PLANS: PublicPlan[] = [
+  {
+    id: 'free-starter',
+    name: 'Free Starter',
+    description: 'Included automatically on signup · Always-online 24/7 bot',
+    priceKes: 0,
+    durationDays: 365,
+    monthlyMessageLimit: 300,
+  },
   {
     id: 'starter',
     name: 'Starter Plan',
@@ -171,11 +180,11 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
 
       {/* Sticky Glass Three-Zone Top Bar */}
       <header className="glass-panel pt-safe sticky top-0 z-30 border-x-0 border-t-0">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5 sm:px-6 sm:py-4">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2.5 px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
           <button
             type="button"
             onClick={() => onNavigate('landing')}
-            className="flex shrink-0 items-center gap-3 text-left whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#00FF88]"
+            className="flex min-w-0 shrink-0 items-center gap-2.5 text-left whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#00FF88]"
           >
             <img
               src="/icon.svg"
@@ -183,16 +192,16 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
               className="h-9 w-9 rounded-xl shadow-[0_0_20px_rgba(0,255,136,0.28)]"
             />
             <div>
-              <span className="block font-display text-base font-semibold tracking-tight text-white">
+              <span className="block font-display text-base sm:text-lg font-semibold tracking-tight text-white">
                 Ultimate Bot
               </span>
-              <span className="hidden text-[11px] text-[#00FF88] sm:block">
-                WhatsApp Business Automation
+              <span className="hidden text-xs text-[#00FF88] sm:block">
+                Always-Online WhatsApp Automation
               </span>
             </div>
           </button>
 
-          <nav className="hidden items-center gap-6 text-xs font-medium text-zinc-300 md:flex">
+          <nav className="hidden items-center gap-5 text-sm font-medium text-zinc-300 lg:flex">
             <a href="#how-to-start" className="shrink-0 whitespace-nowrap transition-colors hover:text-[#00FF88]">
               How It Works
             </a>
@@ -210,14 +219,20 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
             </a>
           </nav>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="sm:hidden">
+              <TextSizeControl compact />
+            </div>
+            <div className="hidden sm:block">
+              <TextSizeControl />
+            </div>
             <PWAInstallButton compact />
 
             <a
               href={WHATSAPP_SUPPORT_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="hidden items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88] sm:inline-flex"
+              className="hidden items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00FF88]/50 hover:text-[#00FF88] md:inline-flex"
             >
               <MessageCircle className="h-3.5 w-3.5 text-[#00FF88]" />
               <span>0746 100 508</span>
@@ -227,7 +242,7 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
               <button
                 type="button"
                 onClick={() => onNavigate(isAdmin ? 'admin' : 'dashboard')}
-                className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-3.5 py-2 text-xs sm:text-sm font-semibold text-black transition-opacity hover:opacity-90"
               >
                 Open Studio
               </button>
@@ -243,7 +258,7 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
                 <button
                   type="button"
                   onClick={() => onNavigate('register')}
-                  className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                  className="neon-glow-btn shrink-0 whitespace-nowrap rounded-lg bg-[#00FF88] px-3.5 py-2 text-xs sm:text-sm font-semibold text-black transition-opacity hover:opacity-90"
                 >
                   Get Started
                 </button>
@@ -263,16 +278,15 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
             className="flex flex-col justify-between space-y-6 lg:col-span-7"
           >
             <div className="space-y-5">
-              <p className="text-xs font-semibold tracking-wide text-[#00FF88]">
-                48-Hour Free Trial · Phone-Only Signup · Built-In WhatsApp Pairing
+              <p className="text-sm font-semibold tracking-wide text-[#00FF88]">
+                Free Plan on Signup · Always Online 24/7 · Built-In WhatsApp Pairing
               </p>
               <h1 className="max-w-2xl text-balance font-display text-4xl font-semibold tracking-tight text-white sm:text-5xl">
                 WhatsApp Replies That Sound Like You
               </h1>
-              <p className="max-w-xl text-base leading-relaxed text-zinc-300">
-                Link your WhatsApp number directly with an 8-character pairing code—no second phone needed. Upload your
-                catalogs, PDFs, or code, match the conversation rhythm to your music and brand style, and let your
-                assistant handle DMs around the clock.
+              <p className="max-w-xl text-base sm:text-lg leading-relaxed text-zinc-300">
+                Link your WhatsApp number once and stay connected 24/7—even when your phone or browser goes offline.
+                Upload catalogs, PDFs, or code, shape your bot&apos;s personality, and reply automatically round the clock.
               </p>
             </div>
 
@@ -339,12 +353,12 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
                 </li>
                 <li className="flex items-start gap-3">
                   <span className="font-mono text-xs font-semibold text-[#00FF88]">04</span>
-                  <span>Enjoy 48 hours free, then top up seamlessly anytime using M-Pesa STK push.</span>
+                  <span>Free plan included on signup — pay via M-Pesa anytime to upgrade and get reconnected instantly.</span>
                 </li>
               </ol>
 
-              <div className="mt-5 border-t border-white/10 pt-3.5 text-xs text-zinc-400">
-                Phone pairing · QR fallback · PDF &amp; Code knowledge · Installable app
+              <div className="mt-5 border-t border-white/10 pt-3.5 text-sm text-zinc-400">
+                Always online 24/7 · Phone &amp; QR linking · PDF &amp; Code knowledge · Installable app
               </div>
             </div>
           </motion.div>
@@ -354,15 +368,15 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
         <section id="how-to-start" className="grid gap-6 border-b border-white/10 py-14 md:grid-cols-3">
           <div className="glass-card rounded-2xl p-6">
             <Smartphone className="h-5 w-5 text-[#00FF88]" />
-            <h2 className="mt-4 text-base font-semibold text-white">1. Link With One Phone Code</h2>
+            <h2 className="mt-4 text-lg font-semibold text-white">1. Link Once, Stay Online 24/7</h2>
             <p className="mt-2 text-sm leading-relaxed text-zinc-400">
-              No second phone needed. Copy your 8-character pairing code into WhatsApp Linked Devices, or switch to QR
-              scan in a single tap.
+              Scan the QR code or use an 8-character phone code in WhatsApp Linked Devices. Your bot stays connected
+              even if your phone or app goes offline.
             </p>
           </div>
           <div className="glass-card rounded-2xl p-6">
             <Sparkles className="h-5 w-5 text-[#00FF88]" />
-            <h2 className="mt-4 text-base font-semibold text-white">2. Train &amp; Shape Personality</h2>
+            <h2 className="mt-4 text-lg font-semibold text-white">2. Train &amp; Shape Personality</h2>
             <p className="mt-2 text-sm leading-relaxed text-zinc-400">
               Upload your price lists, PDFs, Markdown docs, or code files, pick a witty or executive persona, and test
               live in the sandbox.
@@ -370,10 +384,10 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
           </div>
           <div className="glass-card rounded-2xl p-6">
             <MessageSquare className="h-5 w-5 text-[#00FF88]" />
-            <h2 className="mt-4 text-base font-semibold text-white">3. Instant M-Pesa Renewals</h2>
+            <h2 className="mt-4 text-lg font-semibold text-white">3. Instant M-Pesa Reconnection</h2>
             <p className="mt-2 text-sm leading-relaxed text-zinc-400">
-              Your 48-hour trial begins the moment WhatsApp connects. Upgrade in seconds with an M-Pesa STK prompt
-              straight to your phone.
+              Your Free Plan starts immediately on signup. Need more monthly replies? Pay via M-Pesa — get reconnected
+              instantly on your phone.
             </p>
           </div>
         </section>
@@ -560,51 +574,62 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
 
         {/* Dynamic Pricing */}
         <section id="plans" className="border-b border-white/10 py-14">
-          <h2 className="font-display text-2xl font-semibold text-white">Flexible Monthly Plans</h2>
-          <p className="mt-2 text-sm text-zinc-400">
-            Start with a free 48-hour trial. Your trial clock only starts once your WhatsApp connects.
+          <h2 className="font-display text-2xl font-semibold text-white">Flexible Plans — Free Plan Included</h2>
+          <p className="mt-2 text-base text-zinc-400">
+            Every new account gets the Free Starter plan automatically on signup. Upgrade anytime — pay via M-Pesa and get reconnected instantly.
           </p>
-          <div className="mt-8 grid gap-6 md:grid-cols-3">
-            {plans.map((plan, idx) => (
-              <div
-                key={plan.id}
-                className={`flex flex-col justify-between rounded-2xl p-6 ${
-                  idx === 1 ? 'neon-glow-card' : 'glass-card'
-                }`}
-              >
-                <div>
-                  <p className="text-xs text-zinc-400">{plan.description}</p>
-                  <h3 className="mt-1 font-display text-lg font-semibold text-white">{plan.name}</h3>
-                  <p className="mt-4 font-mono text-2xl font-semibold tabular-nums text-[#00FF88]">
-                    KES {plan.priceKes.toLocaleString()}{' '}
-                    <span className="text-xs font-normal text-zinc-400">/ {plan.durationDays} days</span>
-                  </p>
-                  <ul className="mt-4 space-y-2 border-t border-white/10 pt-4 text-xs text-zinc-300">
-                    <li className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 text-[#00FF88]" />{' '}
-                      {plan.monthlyMessageLimit.toLocaleString()} AI replies / month
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 text-[#00FF88]" /> PDF, Code &amp; Markdown bot training
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 text-[#00FF88]" /> Live !search, !dl &amp; M-Pesa STK checkout
-                    </li>
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
-                  className={`mt-6 w-full rounded-xl py-2.5 text-xs font-semibold transition-all ${
-                    idx === 1
-                      ? 'neon-glow-btn bg-[#00FF88] text-black hover:opacity-90'
-                      : 'border border-[#00FF88]/40 bg-black/50 text-[#00FF88] hover:bg-[#00FF88] hover:text-black'
+          <div className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+            {plans.map((plan) => {
+              const isFree = plan.priceKes <= 0;
+              const featured = plan.name.toLowerCase().includes('pro');
+              return (
+                <div
+                  key={plan.id}
+                  className={`flex flex-col justify-between rounded-2xl p-6 ${
+                    featured || isFree ? 'neon-glow-card' : 'glass-card'
                   }`}
                 >
-                  {isAuthenticated ? 'Choose Plan in Billing' : 'Start 48-Hour Trial'}
-                </button>
-              </div>
-            ))}
+                  <div>
+                    <p className="text-sm text-zinc-400">{plan.description}</p>
+                    <h3 className="mt-1.5 font-display text-xl font-semibold text-white">{plan.name}</h3>
+                    <p className="mt-4 font-mono text-2xl font-semibold tabular-nums text-[#00FF88]">
+                      {isFree ? 'FREE' : `KES ${plan.priceKes.toLocaleString()}`}{' '}
+                      <span className="text-xs font-normal text-zinc-400">/ {plan.durationDays} days</span>
+                    </p>
+                    <ul className="mt-4 space-y-2.5 border-t border-white/10 pt-4 text-sm text-zinc-300">
+                      <li className="flex items-center gap-2">
+                        <Check className="h-4 w-4 shrink-0 text-[#00FF88]" />{' '}
+                        {plan.monthlyMessageLimit.toLocaleString()} AI replies / month
+                      </li>
+                      <li className="flex items-center gap-2">
+                        <Check className="h-4 w-4 shrink-0 text-[#00FF88]" /> Always-online 24/7 WhatsApp bot
+                      </li>
+                      <li className="flex items-center gap-2">
+                        <Check className="h-4 w-4 shrink-0 text-[#00FF88]" />{' '}
+                        {isFree ? 'Included automatically on signup' : 'Pay via M-Pesa — get reconnected instantly'}
+                      </li>
+                    </ul>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(isAuthenticated ? (isAdmin ? 'admin' : 'dashboard') : 'register')}
+                    className={`mt-6 min-h-[44px] w-full rounded-xl py-2.5 text-sm font-semibold transition-all ${
+                      featured || isFree
+                        ? 'neon-glow-btn bg-[#00FF88] text-black hover:opacity-90'
+                        : 'border border-[#00FF88]/40 bg-black/50 text-[#00FF88] hover:bg-[#00FF88] hover:text-black'
+                    }`}
+                  >
+                    {isAuthenticated
+                      ? isFree
+                        ? 'Active in Billing'
+                        : 'Upgrade in Billing'
+                      : isFree
+                        ? 'Start Free on Signup'
+                        : 'Get Started Free'}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
 
@@ -729,9 +754,9 @@ export default function LandingView({ isAuthenticated, isAdmin, onNavigate }: La
         </div>
 
         <div className="border-t border-white/10">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4 text-[11px] text-zinc-500">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4 text-xs text-zinc-500">
             <span>© {new Date().getFullYear()} Ultimate Bot · All rights reserved</span>
-            <span>48-Hour Free Trial · Phone Pairing &amp; QR · Installable Mobile App</span>
+            <span>Free Plan Included · Always-Online 24/7 Bots · Phone Pairing &amp; QR · Mobile App</span>
           </div>
         </div>
       </footer>

@@ -1,8 +1,12 @@
 package com.ultimatebot.app
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -17,6 +21,8 @@ import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 
 class MainActivity : AppCompatActivity() {
@@ -24,6 +30,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastLoadedUrl: String = BuildConfig.APP_URL
+    private var isShowingOfflinePage = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -40,14 +49,27 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         swipeRefresh = SwipeRefreshLayout(this).apply {
             setColorSchemeColors(Color.parseColor("#00FF88"))
             setProgressBackgroundColorSchemeColor(Color.parseColor("#111111"))
+            setOnChildScrollUpCallback { _, _ ->
+                webView.scrollY > 0 || webView.canScrollVertically(-1)
+            }
         }
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
 
             settings.apply {
                 javaScriptEnabled = true
@@ -60,6 +82,10 @@ class MainActivity : AppCompatActivity() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                textZoom = 100
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
 
             CookieManager.getInstance().apply {
@@ -80,14 +106,23 @@ class MainActivity : AppCompatActivity() {
                             return false
                         }
                     }
-                    // Open WhatsApp (wa.me), tel:, mailto:, or external docs in native OS apps
-                    startActivity(Intent(Intent.ACTION_VIEW, uri))
-                    return true
+                    // Open WhatsApp (wa.me), tel:, mailto:, or external links in native apps
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     swipeRefresh.isRefreshing = false
+                    if (!url.isNullOrBlank() && !url.startsWith("data:")) {
+                        lastLoadedUrl = url
+                        isShowingOfflinePage = false
+                    }
+                    CookieManager.getInstance().flush()
                 }
 
                 override fun onReceivedError(
@@ -97,6 +132,13 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (request?.isForMainFrame == true) {
                         swipeRefresh.isRefreshing = false
+                        val failingUrl = request.url?.toString()
+                        if (!failingUrl.isNullOrBlank() && !failingUrl.startsWith("data:")) {
+                            lastLoadedUrl = failingUrl
+                        }
+                        if (!isOnline()) {
+                            showOfflineFallback()
+                        }
                     }
                 }
             }
@@ -122,12 +164,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         swipeRefresh.addView(webView)
-        swipeRefresh.setOnRefreshListener { webView.reload() }
+        swipeRefresh.setOnRefreshListener {
+            if (isShowingOfflinePage) {
+                webView.loadUrl(lastLoadedUrl)
+            } else {
+                webView.reload()
+            }
+        }
         setContentView(swipeRefresh)
+
+        registerAutoReconnectObserver()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
+                if (isShowingOfflinePage) {
+                    finish()
+                } else if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
                     finish()
@@ -142,12 +194,79 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isOnline(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun showOfflineFallback() {
+        isShowingOfflinePage = true
+        val safeTarget = lastLoadedUrl.replace("'", "\\'")
+        val html = """
+            <!doctype html>
+            <html>
+            <head>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <style>
+                body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+                       background:#000; color:#f4f4f5; font-family:system-ui,-apple-system,sans-serif; padding:24px; }
+                .card { max-width:360px; width:100%; border:1px solid rgba(0,255,136,0.3); border-radius:20px;
+                        background:rgba(12,18,15,0.95); padding:24px; text-align:center; }
+                .badge { display:inline-block; color:#00FF88; font-size:13px; font-weight:700; margin-bottom:8px; }
+                h1 { margin:0 0 10px; font-size:20px; color:#fff; }
+                p { margin:0 0 18px; font-size:15px; line-height:1.5; color:#a1a1aa; }
+                button { width:100%; border:none; border-radius:12px; padding:14px 18px; font-size:15px;
+                         font-weight:700; background:#00FF88; color:#000; }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="badge">Bots Stay Online 24/7</div>
+                <h1>You're Offline</h1>
+                <p>Your WhatsApp bot remains connected in the cloud while your phone is offline. Reconnect to open your live dashboard.</p>
+                <button onclick="window.location.href='$safeTarget'">Tap to Reconnect</button>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        webView.loadDataWithBaseURL(BuildConfig.APP_URL, html, "text/html", "UTF-8", null)
+    }
+
+    private fun registerAutoReconnectObserver() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runOnUiThread {
+                    if (isShowingOfflinePage) {
+                        webView.loadUrl(lastLoadedUrl)
+                    }
+                }
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (_: Exception) {
+            networkCallback = null
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         webView.saveState(outState)
     }
 
     override fun onDestroy() {
+        networkCallback?.let { cb ->
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            try {
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
         webView.destroy()
         super.onDestroy()
     }

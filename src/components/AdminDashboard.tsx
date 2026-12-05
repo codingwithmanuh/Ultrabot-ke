@@ -27,6 +27,7 @@ import { readLocalDraft, writeLocalDraft } from '../lib/draftStorage';
 import MobileBottomNav from './MobileBottomNav';
 import NeonBootLoader from './NeonBootLoader';
 import { PWAInstallButton } from './PWAInstallButton';
+import TextSizeControl from './TextSizeControl';
 import bot3dBackdrop from '../assets/images/bot_3d_backdrop_1795944356076.jpg';
 
 interface ProviderPreset {
@@ -544,9 +545,9 @@ export default function AdminDashboard({
         method: 'POST',
         body: JSON.stringify({ phone: testStkPhone, amountKes: Number(testStkAmount) }),
       });
-      setNotice(`Test STK Push sent! Lipwa Push ID: ${res.pushId}`);
+      setNotice(`M-Pesa checkout prompt sent! Reference ID: ${res.pushId}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Test STK push failed');
+      setError(err instanceof Error ? err.message : 'Test M-Pesa prompt failed');
     } finally {
       setSendingTestStk(false);
     }
@@ -826,7 +827,7 @@ export default function AdminDashboard({
 
       {/* Frosted Top Header */}
       <header className="glass-panel pt-safe sticky top-0 z-30 border-x-0 border-t-0">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-3.5 sm:px-6 sm:py-4">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
           <div className="flex items-center gap-3">
             <img
               src="/icon.svg"
@@ -834,16 +835,22 @@ export default function AdminDashboard({
               className="h-9 w-9 rounded-xl shadow-[0_0_20px_rgba(0,255,136,0.28)]"
             />
             <div>
-              <span className="block font-display text-base font-semibold text-white">
+              <span className="block font-display text-base sm:text-lg font-semibold text-white">
                 Ultimate Bot Admin
               </span>
-              <span className="text-[11px] text-[#00FF88]">Platform Command Center</span>
+              <span className="text-xs text-[#00FF88]">Platform Command Center</span>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div className="sm:hidden">
+              <TextSizeControl compact />
+            </div>
+            <div className="hidden sm:block">
+              <TextSizeControl />
+            </div>
             <span
-              className={`hidden items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10px] sm:inline-flex ${
+              className={`hidden items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-xs md:inline-flex ${
                 draftState === 'offline'
                   ? 'border-amber-500/40 bg-amber-950/30 text-amber-300'
                   : draftState === 'saving'
@@ -853,9 +860,9 @@ export default function AdminDashboard({
               title="All admin drafts & offline changes autosave every 2 seconds"
             >
               {draftState === 'offline' ? (
-                <Cloud className="h-3 w-3" />
+                <Cloud className="h-3.5 w-3.5" />
               ) : (
-                <CheckCircle2 className="h-3 w-3" />
+                <CheckCircle2 className="h-3.5 w-3.5" />
               )}
               <span>
                 {draftState === 'offline'
@@ -1713,7 +1720,10 @@ export default function AdminDashboard({
                 </form>
 
                 <form onSubmit={sendTestStk} className="space-y-2.5 border-t border-white/10 pt-4">
-                  <p className="text-xs font-semibold text-white">Test Live M-Pesa STK Push</p>
+                  <p className="text-sm font-semibold text-white">Test Live M-Pesa Checkout</p>
+                  <p className="text-xs text-zinc-400">
+                    Pay via M-Pesa — get reconnected instantly test prompt.
+                  </p>
                   <div className="flex gap-2">
                     <input
                       type="tel"
@@ -1721,22 +1731,23 @@ export default function AdminDashboard({
                       placeholder="0746100508"
                       value={testStkPhone}
                       onChange={(e) => setTestStkPhone(e.target.value)}
-                      className="glass-input flex-1 rounded-xl px-3 py-2 font-mono text-xs text-white"
+                      className="glass-input flex-1 rounded-xl px-3 py-2 font-mono text-sm text-white"
                     />
                     <input
                       type="number"
                       min={1}
                       value={testStkAmount}
                       onChange={(e) => setTestStkAmount(Number(e.target.value))}
-                      className="glass-input w-20 rounded-xl px-2.5 py-2 font-mono text-xs text-white"
+                      className="glass-input w-20 rounded-xl px-2.5 py-2 font-mono text-sm text-white"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={sendingTestStk || !data.lipwa.configured}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#00FF88]/40 bg-black/50 py-2 text-xs font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black disabled:opacity-40"
+                    className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#00FF88]/40 bg-black/50 py-2 text-sm font-semibold text-[#00FF88] hover:bg-[#00FF88] hover:text-black disabled:opacity-40"
                   >
-                    <Send className="h-3.5 w-3.5" /> {sendingTestStk ? 'Sending STK...' : 'Send Test STK Push'}
+                    <Send className="h-4 w-4" />{' '}
+                    {sendingTestStk ? 'Sending M-Pesa Prompt...' : 'Send M-Pesa Test Prompt'}
                   </button>
                 </form>
               </section>
@@ -1940,7 +1951,12 @@ export default function AdminDashboard({
             {/* M-Pesa Payments Ledger */}
             <section className="glass-card rounded-2xl p-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
-                <h2 className="font-display text-sm font-semibold text-white">M-Pesa Payments Ledger</h2>
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-white">M-Pesa Payments Ledger</h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Payments verify and reconnect users automatically. Manual confirmation below is only for edge overrides.
+                  </p>
+                </div>
                 <select
                   value={paymentStatusFilter}
                   onChange={(e) => setPaymentStatusFilter(e.target.value)}

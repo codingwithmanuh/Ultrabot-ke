@@ -67,6 +67,10 @@ export async function requireAuthUser(req: Request, res: Response): Promise<User
     res.status(401).json({ error: 'Authentication required' });
     return null;
   }
+  if (user.status !== 'active') {
+    res.status(403).json({ error: 'This account is suspended. Contact administrator.' });
+    return null;
+  }
   return user;
 }
 

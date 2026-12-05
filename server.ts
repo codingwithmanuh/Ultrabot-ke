@@ -10,8 +10,33 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
 
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(
+        [
+          'export class ErrorOverlay extends HTMLElement {}',
+          'export function createHotContext() {',
+          '  return { accept() {}, dispose() {}, prune() {}, invalidate() {}, on() {}, off() {}, send() {}, data: {} };',
+          '}',
+          'export function updateStyle(id, css) {',
+          '  if (typeof document === "undefined") return;',
+          '  let el = document.querySelector(`style[data-vite-dev-id="${id}"]`);',
+          '  if (!el) {',
+          '    el = document.createElement("style");',
+          '    el.setAttribute("data-vite-dev-id", id);',
+          '    document.head.appendChild(el);',
+          '  }',
+          '  el.textContent = css;',
+          '}',
+          'export function removeStyle(id) {',
+          '  if (typeof document === "undefined") return;',
+          '  document.querySelector(`style[data-vite-dev-id="${id}"]`)?.remove();',
+          '}',
+          'export function injectQuery(url) { return url; }',
+        ].join('\n')
+      );
+    });
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

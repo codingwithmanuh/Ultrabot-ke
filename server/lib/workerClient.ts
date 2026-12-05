@@ -7,10 +7,24 @@ function isRunningOnVercel(): boolean {
   return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
 }
 
+export async function isExternalWorkerReachable(remoteUrl?: string): Promise<boolean> {
+  const url = (remoteUrl ?? (await store.getWorkerUrl())).trim();
+  if (!url) return false;
+  try {
+    const health = await fetch(`${url.replace(/\/$/, '')}/health`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    return health.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function isWorkerConfigured(): Promise<boolean> {
   if (!isRunningOnVercel()) return true;
   const [remoteUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
-  return Boolean(remoteUrl || heartbeat.alive);
+  if (heartbeat.alive) return true;
+  return isExternalWorkerReachable(remoteUrl);
 }
 
 export async function getWhatsAppEngineMode(): Promise<{
@@ -51,13 +65,15 @@ export async function getWhatsAppEngineMode(): Promise<{
         lastHeartbeatAt: heartbeat.lastSeenAt,
       };
     }
-    return {
-      ready: !isRunningOnVercel(),
-      mode: 'external',
-      remoteUrl,
-      activeSockets: 0,
-      lastHeartbeatAt: heartbeat.lastSeenAt,
-    };
+    if (isRunningOnVercel()) {
+      return {
+        ready: false,
+        mode: 'worker_required',
+        remoteUrl,
+        activeSockets: 0,
+        lastHeartbeatAt: heartbeat.lastSeenAt,
+      };
+    }
   }
 
   if (heartbeat.alive) {
@@ -98,9 +114,11 @@ async function dispatchViaWorkerQueue<T>(path: string, payload: Record<string, u
         ? 'WA_RECONNECT'
         : path === '/internal/whatsapp/disconnect'
           ? 'WA_DISCONNECT'
-          : path === '/internal/whatsapp/send'
-            ? 'WA_SEND_MESSAGE'
-            : null;
+          : path === '/internal/whatsapp/pause'
+            ? 'WA_PAUSE'
+            : path === '/internal/whatsapp/send'
+              ? 'WA_SEND_MESSAGE'
+              : null;
   if (!jobType) throw new Error('Unknown WhatsApp operation');
 
   const jobId = await store.enqueueWorkerJob(jobType, payload);
@@ -121,7 +139,7 @@ async function dispatchViaWorkerQueue<T>(path: string, payload: Record<string, u
   }
 
   if (jobType === 'WA_SEND_MESSAGE') {
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 400));
       const job = await store.getWorkerJobStatus(jobId);
@@ -144,50 +162,58 @@ export async function callWorker<T = Record<string, unknown>>(
   const [baseUrl, heartbeat] = await Promise.all([store.getWorkerUrl(), store.getWorkerHeartbeat()]);
 
   if (baseUrl) {
-    let parsedUrl: URL;
+    let parsedUrl: URL | null = null;
     try {
       parsedUrl = new URL(baseUrl);
     } catch {
-      throw new Error('Configured WhatsApp worker URL is invalid');
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error('WhatsApp worker URL must use http:// or https://');
-    }
-    if (
-      isRunningOnVercel() &&
-      (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === '0.0.0.0')
-    ) {
-      if (heartbeat.alive) {
-        return dispatchViaWorkerQueue<T>(path, payload);
-      }
-      throw new Error('WHATSAPP_WORKER_URL cannot point to localhost in production.');
+      parsedUrl = null;
     }
 
-    const rawBody = JSON.stringify(payload);
-    const { timestamp, signature } = signWorkerPayload(rawBody);
+    const validProto = parsedUrl && (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:');
+    const isLocalhost =
+      parsedUrl &&
+      (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === '0.0.0.0');
 
-    try {
-      const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-worker-timestamp': timestamp,
-          'x-worker-signature': signature,
-        },
-        body: rawBody,
-        signal: AbortSignal.timeout(20_000),
-      });
+    if (validProto && !(isRunningOnVercel() && isLocalhost)) {
+      const rawBody = JSON.stringify(payload);
+      const { timestamp, signature } = signWorkerPayload(rawBody);
 
-      const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || `WhatsApp worker returned HTTP ${res.status}`);
+      try {
+        const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-worker-timestamp': timestamp,
+            'x-worker-signature': signature,
+          },
+          body: rawBody,
+          signal: AbortSignal.timeout(20_000),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+        if (res.ok) {
+          return data;
+        }
+        // Only fall back to worker_queue if the worker lacks this endpoint (404) or hit a gateway error (5xx)
+        if (res.status !== 404 && res.status < 500) {
+          throw new Error(data.error || `WhatsApp worker returned HTTP ${res.status}`);
+        }
+        if (heartbeat.alive) {
+          return dispatchViaWorkerQueue<T>(path, payload);
+        }
+        if (isRunningOnVercel()) {
+          throw new Error(data.error || `WhatsApp worker returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        if (heartbeat.alive) {
+          return dispatchViaWorkerQueue<T>(path, payload);
+        }
+        if (isRunningOnVercel()) {
+          throw err;
+        }
       }
-      return data;
-    } catch (err) {
-      if (heartbeat.alive) {
-        return dispatchViaWorkerQueue<T>(path, payload);
-      }
-      throw err;
+    } else if (heartbeat.alive) {
+      return dispatchViaWorkerQueue<T>(path, payload);
     }
   }
 
@@ -227,6 +253,14 @@ export async function callWorker<T = Record<string, unknown>>(
     await embeddedWhatsAppEngine.disconnectSession(String(payload.sessionId), {
       userId: payload.userId ? String(payload.userId) : undefined,
     });
+    return { ok: true } as T;
+  }
+  if (path === '/internal/whatsapp/pause') {
+    await embeddedWhatsAppEngine.pauseSession(
+      String(payload.sessionId),
+      payload.reason ? String(payload.reason) : 'Account suspended by administrator',
+      payload.userId ? String(payload.userId) : undefined
+    );
     return { ok: true } as T;
   }
   throw new Error('Unknown WhatsApp operation');

@@ -43,7 +43,7 @@ export async function runHelperAiChat(params: {
     '3. Training their bot in **Train AI** using the Interest & Music Survey Trainer or uploading PDFs, Markdown docs, or source code files.',
     '4. Picking a Persona Preset (or letting music preferences auto-shape their bot personality) and choosing OpenRouter / AI models.',
     '5. Using built-in WhatsApp commands like `!search <topic>`, `!dl <url>`, `!persona`, and `!help`.',
-    '6. Upgrading via M-Pesa STK push (enter Safaricom number, pick a plan, approve PIN on phone).',
+    '6. Pay via M-Pesa to upgrade or get reconnected instantly (free plan included automatically on signup).',
     '7. If an admin asks about OpenRouter or Lipwa setup, explain the Admin Console AI Integrations and Lipwa & Plans tabs clearly.',
     'Format answers with clean Markdown (bold highlights, numbered steps, short code tags) and never expose internal file paths or private system internals.',
     params.contextHint ? `Current page context: ${params.contextHint}` : '',
@@ -100,7 +100,7 @@ export async function runHelperAiChat(params: {
       '1. **Sign in** with your phone number and password.\n' +
       '2. Open **WhatsApp Link** and tap **Get Pairing Code** (or **Scan QR Code**).\n' +
       '3. Open **Personality** to pick a fun vibe, and visit **Train AI** to upload **PDFs, Markdown, or code files**.\n' +
-      '4. Visit **M-Pesa Billing** anytime to extend beyond your 48-hour free trial.',
+      '4. Your Free Plan is active from signup — pay via M-Pesa anytime in **Billing** to upgrade and get reconnected instantly.',
     engine: 'Ultimate Bot Guide',
   };
 }
